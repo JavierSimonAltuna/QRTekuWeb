@@ -17,6 +17,7 @@ Algoritmo de asignación (orden de prioridad):
 from __future__ import annotations
 
 import base64
+import io
 import json
 import sqlite3
 import threading
@@ -25,6 +26,10 @@ from pathlib import Path
 from typing import Optional
 
 import qr_teku_core as core
+
+# Tipos de cola válidos (congelado añadido en v7.2)
+QUEUE_TYPES = ("ambiente", "refrigerado", "congelado")
+_TIPO_CARGA = {"ambiente": "AMBIENTE", "refrigerado": "REFRIGERADO", "congelado": "CONGELADO"}
 
 
 # ─── Ubicación de la persistencia ──────────────────────────────
@@ -428,7 +433,8 @@ class QueueManager:
             "playa": row.get("playa", ""), "muelle": row.get("muelle", ""),
             "hora_salida": hora_salida, "hora_acule": row.get("hora_acule", ""),
             "expedicion": row.get("expedicion", ""), "cod_centro": row.get("cod_centro", ""),
-            "tipo_carga": "REFRIGERADO" if is_refr else "AMBIENTE",
+            "tipo_carga": ("CONGELADO" if row.get("queue_type") == "congelado"
+                           else "REFRIGERADO" if is_refr else "AMBIENTE"),
             "agencia": row.get("agencia", ""), "cif": row.get("cif", ""),
             "precintos": row.get("precintos_data", []),
             "qr_png_b64": qr_b64, "qr_payload_compact": compact,
@@ -445,7 +451,7 @@ class QueueManager:
             "gallego_urgente": bool(row.get("gallego_urgente", False)),
             "touliv1": row.get("touliv1"), "ruta_carga": row.get("ruta_carga"),
             "ruta": row.get("ruta", ""), "pallets": row.get("pallets", ""),
-            "comment": "", "blocked": False, "helper_id": None,
+            "comment": "", "traffic_comment": "", "blocked": False, "helper_id": None,
             "load_start_at": None, "load_end_at": None, "checklist": None, "photos": [],
             "reserved_for": None,
         }
@@ -615,6 +621,16 @@ class QueueManager:
                     return {"ok": True}
             return {"ok": False, "error": "No encontrado"}
 
+    def set_traffic_comment(self, item_id: str, comment: str) -> dict:
+        """Comentario de tráfico (distinto del comentario del supervisor)."""
+        with self._lock:
+            for it in self._items:
+                if it["id"] == item_id:
+                    it["traffic_comment"] = str(comment or "").strip()
+                    self._persist_item(it)
+                    return {"ok": True}
+            return {"ok": False, "error": "No encontrado"}
+
     def set_urgent(self, item_id: str, urgente: bool) -> dict:
         with self._lock:
             for it in self._items:
@@ -681,14 +697,17 @@ class QueueManager:
             return {"ok": False, "error": "No encontrado o no está en cola"}
 
     def change_queue_type(self, item_id: str, new_type: str) -> dict:
-        if new_type not in ("ambiente", "refrigerado"):
+        if new_type not in QUEUE_TYPES:
             return {"ok": False, "error": "Tipo inválido"}
         with self._lock:
             for it in self._items:
                 if it["id"] == item_id and it["status"] in ("queued", "assigned", "pending_merch"):
+                    prev = it.get("queue_type", "ambiente")
                     it["queue_type"] = new_type
-                    it["tipo_carga"] = "REFRIGERADO" if new_type == "refrigerado" else "AMBIENTE"
+                    it["tipo_carga"] = _TIPO_CARGA[new_type]
                     self._persist_item(it)
+                    self._add_audit("cambio_cola", item_id=item_id, destino=it.get("destino"),
+                                    viaje_n=it.get("viaje_n"), de=prev, a=new_type)
                     return {"ok": True}
             return {"ok": False, "error": "No encontrado"}
 
@@ -753,6 +772,9 @@ class QueueManager:
             assigned_ref =        [it for it in self._items if it["status"] == "assigned"     and _qt(it) == "refrigerado"]
             pending_amb  = sorted([it for it in self._items if it["status"] == "pending_merch" and _qt(it) == "ambiente"],   key=sort_p)
             pending_ref  = sorted([it for it in self._items if it["status"] == "pending_merch" and _qt(it) == "refrigerado"], key=sort_p)
+            queued_con   = sorted([it for it in self._items if it["status"] == "queued"       and _qt(it) == "congelado"],    key=sort_q)
+            assigned_con =        [it for it in self._items if it["status"] == "assigned"     and _qt(it) == "congelado"]
+            pending_con  = sorted([it for it in self._items if it["status"] == "pending_merch" and _qt(it) == "congelado"],  key=sort_p)
 
             # Done: últimos 50 de la DB (histórico completo)
             try:
@@ -770,6 +792,8 @@ class QueueManager:
                 "assigned": assigned_amb, "assigned_refr": assigned_ref,
                 "done": done,
                 "pending_merch": pending_amb, "pending_merch_refr": pending_ref,
+                "queued_con": queued_con, "assigned_con": assigned_con,
+                "pending_merch_con": pending_con,
                 "loaders": self._loaders,
                 "counts": {
                     "queued":           len(queued_amb),
@@ -779,6 +803,9 @@ class QueueManager:
                     "done":             len(done),
                     "pending_merch":    len(pending_amb),
                     "pending_merch_refr": len(pending_ref),
+                    "queued_con":       len(queued_con),
+                    "assigned_con":     len(assigned_con),
+                    "pending_merch_con": len(pending_con),
                     "blocked":          blocked_count,
                 },
             }
@@ -786,6 +813,84 @@ class QueueManager:
     # ────────────────────────────────────────────────────────────
     # Cargadores
     # ────────────────────────────────────────────────────────────
+    def debug_info(self) -> dict:
+        """Resumen del estado interno de la cola (botón Debug)."""
+        with self._lock:
+            by_state: dict = {}
+            for it in self._items:
+                k = f'{it.get("status")}/{it.get("queue_type", "ambiente")}'
+                by_state[k] = by_state.get(k, 0) + 1
+            try:
+                with self._conn() as conn:
+                    db_counts = dict(conn.execute(
+                        "SELECT status, COUNT(*) FROM items GROUP BY status").fetchall())
+                    audit_n = conn.execute("SELECT COUNT(*) FROM audit").fetchone()[0]
+            except Exception as e:
+                db_counts, audit_n = {"error": str(e)}, None
+            return {
+                "ok": True,
+                "db_file": str(DB_FILE),
+                "items_en_memoria": len(self._items),
+                "por_estado_y_cola": by_state,
+                "items_en_db_por_estado": db_counts,
+                "entradas_auditoria": audit_n,
+                "cargadores": [
+                    {"id": l.get("id"), "name": l.get("name"),
+                     "queue_type": l.get("queue_type", "ambiente"), "active": l.get("active")}
+                    for l in self._loaders
+                ],
+            }
+
+    # Columnas del CSV de cargas
+    CSV_CARGAS_COLS = [
+        "id", "viaje_n", "status", "queue_type", "tipo_carga", "destino", "cod_centro",
+        "matriculas", "tractora", "remolque", "agencia", "cif", "muelle", "playa",
+        "hora_salida", "hora_acule", "urgente", "bloqueado", "assigned_to", "helper_id",
+        "assigned_at", "load_start_at", "load_end_at", "finished_at", "completed_muelle",
+        "ruta_carga", "numsup_count", "ruta", "pallets", "source", "comment", "traffic_comment",
+        "queued_at",
+    ]
+    CSV_ACTIVIDAD_COLS = ["ts", "action", "item_id", "viaje_n", "destino", "loader_id", "detalle"]
+
+    def all_items_for_export(self) -> list[dict]:
+        """Items activos (memoria) + histórico de completadas (DB), sin duplicados."""
+        with self._lock:
+            items = {it["id"]: it for it in self._items}
+            try:
+                with self._conn() as conn:
+                    for (data,) in conn.execute("SELECT data FROM items"):
+                        it = json.loads(data)
+                        items.setdefault(it.get("id"), it)
+            except Exception:
+                pass
+        return sorted(items.values(), key=lambda it: it.get("queued_at") or "")
+
+    def export_csv_text(self, kind: str) -> str:
+        """CSV (separador ';', para Excel en español) de 'cargas' o 'actividad'."""
+        import csv
+        buf = io.StringIO()
+        if kind == "cargas":
+            cols = self.CSV_CARGAS_COLS
+            w = csv.DictWriter(buf, fieldnames=cols, delimiter=";", extrasaction="ignore")
+            w.writeheader()
+            for it in self.all_items_for_export():
+                row = {c: it.get(c, "") for c in cols}
+                row["bloqueado"] = "SI" if it.get("blocked") else ""
+                row["urgente"] = "SI" if it.get("urgente") else ""
+                w.writerow({k: ("" if v is None else v) for k, v in row.items()})
+        elif kind == "actividad":
+            cols = self.CSV_ACTIVIDAD_COLS
+            w = csv.DictWriter(buf, fieldnames=cols, delimiter=";")
+            w.writeheader()
+            for e in reversed(self.get_audit_log(limit=100000)):
+                base = {c: e.get(c, "") for c in cols if c != "detalle"}
+                extra = {k: v for k, v in e.items() if k not in cols}
+                base["detalle"] = json.dumps(extra, ensure_ascii=False) if extra else ""
+                w.writerow({k: ("" if v is None else v) for k, v in base.items()})
+        else:
+            raise ValueError(f"Tipo de export desconocido: {kind}")
+        return buf.getvalue()
+
     def _get_loader(self, loader_id: str) -> Optional[dict]:
         for l in self._loaders:
             if l["id"] == loader_id:

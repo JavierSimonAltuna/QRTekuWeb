@@ -7,7 +7,8 @@ para que los móviles de cargadores (en LAN) puedan llamarlos.
 Misma firma que el bridge pywebview:
     POST /api/<método>   body JSON {args, kwargs}   →   200 JSON respuesta
 
-El handler también sirve los ficheros estáticos de web/ como antes.
+El handler también sirve los ficheros estáticos de web/ como antes, y
+GET /api/download/cargas.csv | actividad.csv para exportar desde el navegador.
 """
 
 import json
@@ -52,7 +53,9 @@ ALLOWED_METHODS = {
     "queue_set_load_start",
     "queue_set_load_end",
     "queue_change_queue_type",
+    "queue_set_traffic_comment",
     # Diagnóstico
+    "queue_debug",
     "get_odbc_diagnostics",
     "get_debug_log",
     # Gestión de cargadores (supervisor)
@@ -93,6 +96,32 @@ def make_handler(api, web_dir: str):
         def log_message(self, format, *args):
             # Silencio (evita ruido en consola)
             return
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            if path.startswith("/api/download/"):
+                name = path[len("/api/download/"):]
+                kinds = {"cargas.csv": "cargas", "actividad.csv": "actividad"}
+                if name not in kinds:
+                    self._json(404, {"ok": False, "error": "Not found"})
+                    return
+                try:
+                    import queue_manager
+                    from datetime import datetime
+                    text = queue_manager.get_manager().export_csv_text(kinds[name])
+                    payload = text.encode("utf-8-sig")
+                    fname = f"{kinds[name]}_{datetime.now():%Y%m%d_%H%M%S}.csv"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/csv; charset=utf-8")
+                    self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                except Exception as e:
+                    log_exc(f"HTTP download {name}", e)
+                    self._json(500, {"ok": False, "error": str(e)})
+                return
+            super().do_GET()
 
         def do_OPTIONS(self):
             self.send_response(204)

@@ -263,7 +263,7 @@ const LoginScreen = ({ onLogin }) => {
         />
         <div style={{ display: "none", flexDirection: "column", alignItems: "center", gap: 6 }}>
           <div style={LS.loginLogo}>P</div>
-          <div style={LS.loginBrand}>PULSO 6.0</div>
+          <div style={LS.loginBrand}>PULSO 7.2</div>
         </div>
         <div style={LS.loginSubtitle}>App Cargador · Bleecker</div>
       </div>
@@ -341,7 +341,8 @@ const WaitingScreen = ({ loader, queuedCount, requesting, onRequest, onLogout })
 // Carga asignada (la pantalla principal del cargador)
 // ───────────────────────────────────────────────────────────────
 const AssignedScreen = ({ item, queuedCount, loader, onFinalize, onRefreshPrecintos, refreshingPrec, onLogout, onSetLoadStart, onSetLoadEnd }) => {
-  const tipoRefr = item.tipo_carga === "REFRIGERADO";
+  const tipoCong = item.tipo_carga === "CONGELADO";
+  const tipoRefr = item.tipo_carga === "REFRIGERADO" || tipoCong;
   const [checklist, setChecklist] = useState(() =>
     Object.fromEntries(CHECKLIST_ITEMS.map(({ key }) => [
       key,
@@ -411,7 +412,7 @@ const AssignedScreen = ({ item, queuedCount, loader, onFinalize, onRefreshPrecin
               background: tipoRefr ? "#0ea5e9" : "#fafaf9",
               color: tipoRefr ? "#fff" : "#0c0a09",
             }}>
-              {tipoRefr ? "❄ REFR" : `P-${item.playa ? Math.ceil((parseInt(item.playa, 10) || 0) / 100) || 1 : 1}`}
+              {tipoCong ? "❄❄ CONG" : tipoRefr ? "❄ REFR" : `P-${item.playa ? Math.ceil((parseInt(item.playa, 10) || 0) / 100) || 1 : 1}`}
             </span>
           </div>
           {isCombinedTrip && (
@@ -467,10 +468,10 @@ const AssignedScreen = ({ item, queuedCount, loader, onFinalize, onRefreshPrecin
             <span style={LS.qrCardKicker}>CARGA TEKU · CÓDIGO BLEECKER</span>
             <span style={{
               ...LS.tipoPill,
-              background: tipoRefr ? "#0ea5e9" : "#fb923c",
+              background: tipoCong ? "#7c3aed" : tipoRefr ? "#0ea5e9" : "#fb923c",
               color: "#fff",
             }}>
-              {tipoRefr ? "❄ REFRIGERADO" : "☼ AMBIENTE"}
+              {tipoCong ? "❄❄ CONGELADO" : tipoRefr ? "❄ REFRIGERADO" : "☼ AMBIENTE"}
             </span>
           </div>
           <div style={LS.qrCardTitle}>EXP. {(item.destino || "").toUpperCase()}</div>

@@ -1,4 +1,4 @@
-// PULSO 6.0 · Supervisor de cargas Garvasa
+// PULSO 7.2 · Supervisor de cargas Garvasa
 // preview del Word a la derecha (idéntico al print real).
 
 const { useState, useMemo, useRef, useEffect, useCallback } = React;
@@ -331,11 +331,10 @@ const QRTekuApp = () => {
     if (idx === selectedIdx) { setSelectedIdx(null); setTabletPane("list"); return; }
     setSelectedIdx(idx);
     setTabletPane("detail");
-    if (!editing[idx]) {
-      const row = filtered[idx];
-      const state = initRowEdit(row);
+    const row = filtered[idx];
+    if (!editing[idx] || editing[idx]._rowN !== (row?.n ?? null)) {
+      const state = { ...initRowEdit(row), _rowN: row?.n ?? null };
       setEditing((e) => ({ ...e, [idx]: state }));
-      // Disparar ODBC lookup
       lookupCifAgencia(idx, row);
     }
   }, [selectedIdx, editing, filtered, initRowEdit, lookupCifAgencia]);
@@ -452,6 +451,10 @@ const QRTekuApp = () => {
       return;
     }
     const r = filtered[idx];
+    if (!r || (state?._rowN !== undefined && state._rowN !== (r.n ?? null))) {
+      pushToast("Error: la fila ha cambiado. Vuelve a seleccionarla.", "error");
+      return;
+    }
     const payload = buildPayload(state);
     const meta = buildMeta(state);
     const precintos = state.precintos.map((p) => ({ centro: p.centro, precinto: p.code }));
@@ -487,6 +490,10 @@ const QRTekuApp = () => {
     const r = filtered[idx];
     const st = editing[idx];
     if (!r) return;
+    if (st?._rowN !== undefined && st._rowN !== (r.n ?? null)) {
+      pushToast("Error: la fila ha cambiado. Vuelve a seleccionarla.", "error");
+      return;
+    }
     // Enriquecer la fila con CIF/agencia editados antes de encolar
     const payload = {
       ...r,
@@ -553,7 +560,7 @@ const QRTekuApp = () => {
             <span style={S.logoBar} />
           </div>
           <div style={{ display: "flex", flexDirection: "column", lineHeight: 1.15 }}>
-            <span style={{ fontSize: 14, fontWeight: 700, color: "#fafaf9", letterSpacing: -0.3 }}>PULSO 6.0</span>
+            <span style={{ fontSize: 14, fontWeight: 700, color: "#fafaf9", letterSpacing: -0.3 }}>PULSO 7.2</span>
             <span style={{ fontSize: 11, color: "rgba(255,255,255,0.5)", letterSpacing: 0.3 }}>Garvasa</span>
           </div>
           {hasFile && (
@@ -844,7 +851,7 @@ const QRTekuApp = () => {
       </div>
 
       {/* Tweaks */}
-      <TweaksPanel title="Tweaks · PULSO 6.0">
+      <TweaksPanel title="Tweaks · PULSO 7.2">
         <TweakSection label="Vista">
           <TweakToggle label="Tabla compacta"   value={tw.denseTable}     onChange={(v) => setTweak("denseTable", v)} />
           <TweakToggle label="Mostrar JSON"     value={tw.showJsonPanel}  onChange={(v) => setTweak("showJsonPanel", v)} />

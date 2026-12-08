@@ -678,7 +678,7 @@ class Api:
 
     def app_info(self) -> dict:
         return {
-            "version": "6.0",
+            "version": "7.2",
             "name": "PULSO",
             "company": "Garvasa",
             "platform": os.name,
@@ -773,6 +773,44 @@ class Api:
         try:
             return queue_manager.get_manager().change_queue_type(item_id, new_type)
         except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def queue_set_traffic_comment(self, item_id: str, comment: str) -> dict:
+        """Guarda el comentario de tráfico de un item de la cola."""
+        try:
+            return queue_manager.get_manager().set_traffic_comment(item_id, str(comment or ""))
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def queue_debug(self) -> dict:
+        """Diagnóstico del estado de la cola (botón Debug del supervisor)."""
+        try:
+            return queue_manager.get_manager().debug_info()
+        except Exception as e:
+            return {"ok": False, "error": str(e), "trace": traceback.format_exc()}
+
+    def export_cargas_csv(self) -> dict:
+        """Exporta cargas y actividad a CSV en SAVE_DIR/exports y abre la carpeta."""
+        try:
+            mgr = queue_manager.get_manager()
+            out_dir = core.SAVE_DIR / "exports"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            files = []
+            for kind in ("cargas", "actividad"):
+                p = out_dir / f"{kind}_{stamp}.csv"
+                # utf-8-sig: Excel reconoce bien acentos y ñ
+                p.write_text(mgr.export_csv_text(kind), encoding="utf-8-sig")
+                files.append(str(p))
+            try:
+                if os.name == "nt":
+                    os.startfile(str(out_dir))  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            log(f"CSV exportado: {files}")
+            return {"ok": True, "files": files, "dir": str(out_dir)}
+        except Exception as e:
+            log_exc("export_cargas_csv", e)
             return {"ok": False, "error": str(e)}
 
     def queue_force_queued(self, item_id: str) -> dict:
@@ -1088,7 +1126,7 @@ class Api:
             pin = str(pin).strip()
             if not loader_id or not name or not pin:
                 return {"ok": False, "error": "ID, nombre y PIN son obligatorios"}
-            if queue_type not in ("ambiente", "refrigerado"):
+            if queue_type not in queue_manager.QUEUE_TYPES:
                 queue_type = "ambiente"
             mgr = queue_manager.get_manager()
             return mgr.upsert_loader({
