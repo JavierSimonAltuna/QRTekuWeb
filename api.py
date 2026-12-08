@@ -21,6 +21,121 @@ import webview
 
 import qr_teku_core as core
 import queue_manager
+from app_logger import log, log_exc, get_log_lines, LOG_FILE
+
+
+class _GraphReader:
+    """Cliente Microsoft Graph API para SharePoint — sin dependencias externas."""
+
+    def __init__(self):
+        self._cfg = self._load_config()
+
+    @staticmethod
+    def _load_config() -> dict:
+        try:
+            f = core.SAVE_DIR / "graph_config.json"
+            if f.exists():
+                return json.loads(f.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        return {}
+
+    def get_config_safe(self) -> dict:
+        c = dict(self._cfg)
+        if c.get("client_secret"):
+            c["client_secret"] = "•" * 36
+        return c
+
+    def is_configured(self) -> bool:
+        return bool(
+            self._cfg.get("enabled") and
+            self._cfg.get("tenant_id") and
+            self._cfg.get("client_id") and
+            self._cfg.get("client_secret")
+        )
+
+    def save_config(self, cfg: dict):
+        current = self._load_config()
+        merged = {**current, **cfg}
+        if (cfg.get("client_secret") or "").startswith("•") and current.get("client_secret"):
+            merged["client_secret"] = current["client_secret"]
+        core.SAVE_DIR.mkdir(parents=True, exist_ok=True)
+        (core.SAVE_DIR / "graph_config.json").write_text(
+            json.dumps(merged, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        self._cfg = merged
+
+    def _token(self) -> str:
+        import msal
+        app = msal.ConfidentialClientApplication(
+            self._cfg["client_id"],
+            authority=f"https://login.microsoftonline.com/{self._cfg['tenant_id']}",
+            client_credential=self._cfg["client_secret"],
+        )
+        res = app.acquire_token_for_client(scopes=["https://graph.microsoft.com/.default"])
+        if "access_token" not in res:
+            raise RuntimeError(res.get("error_description") or res.get("error") or "Auth error")
+        return res["access_token"]
+
+    def _get(self, path: str) -> dict:
+        import requests as _req
+        r = _req.get(
+            f"https://graph.microsoft.com/v1.0{path}",
+            headers={"Authorization": f"Bearer {self._token()}"},
+            timeout=30,
+        )
+        r.raise_for_status()
+        return r.json()
+
+    def _site_id(self) -> str:
+        sp = (self._cfg.get("sharepoint_url") or "").rstrip("/")
+        host = sp.split("//", 1)[-1].split("/")[0]
+        sp_path = (self._cfg.get("site_path") or "").strip("/")
+        endpoint = f"/sites/{host}:/{sp_path}" if sp_path else f"/sites/{host}"
+        return self._get(endpoint)["id"]
+
+    def list_folder_files(self) -> list:
+        site = self._site_id()
+        folder = (self._cfg.get("folder_path") or "").strip("/")
+        if folder:
+            data = self._get(f"/sites/{site}/drive/root:/{folder}:/children")
+        else:
+            data = self._get(f"/sites/{site}/drive/root/children")
+        out = []
+        for item in data.get("value", []):
+            if not item.get("name", "").lower().endswith(".xlsx"):
+                continue
+            # server_url = item ID de Graph (único, estable, descargable directamente)
+            out.append({
+                "name":       item["name"],
+                "server_url": item["id"],
+                "modified":   item.get("lastModifiedDateTime", ""),
+                "size_kb":    round((item.get("size") or 0) / 1024),
+            })
+        return out
+
+    def download_bytes(self, item_id: str):
+        """Descarga un archivo de SharePoint por su Graph item ID."""
+        import requests as _req
+        site = self._site_id()
+        tok = self._token()
+        # Obtener nombre del archivo
+        meta = _req.get(
+            f"https://graph.microsoft.com/v1.0/sites/{site}/drive/items/{item_id}",
+            headers={"Authorization": f"Bearer {tok}"},
+            timeout=15,
+        )
+        meta.raise_for_status()
+        filename = meta.json().get("name", "plan_carga.xlsx")
+        # Descargar contenido
+        r = _req.get(
+            f"https://graph.microsoft.com/v1.0/sites/{site}/drive/items/{item_id}/content",
+            headers={"Authorization": f"Bearer {tok}"},
+            timeout=60,
+            allow_redirects=True,
+        )
+        r.raise_for_status()
+        return r.content, filename
 
 
 class Api:
@@ -29,10 +144,21 @@ class Api:
     def __init__(self):
         self._window: webview.Window = None
         self._last_excel_path: str = ""
+        self._last_fecha_b2: str = ""
         self._last_payload: dict = {}
         self._last_destino: str = ""
         self._last_precintos: list = []
         self._picker_open: bool = False
+        self._rows: list = []   # filas enriquecidas del último Excel cargado
+        self._excel_sessions: list = []  # historial de Excels cargados (máx 3)
+        self._ip_lan: str = "127.0.0.1"
+        self._port: int = 8765
+        self._graph_server_url: str = ""   # Graph item ID del archivo SP activo
+        self._graph_active_name: str = ""  # nombre del archivo SP activo (para mostrar)
+
+    def set_server_info(self, ip_lan: str, port: int):
+        self._ip_lan = ip_lan
+        self._port = port
 
     def set_window(self, window):
         self._window = window
@@ -83,8 +209,10 @@ class Api:
         Devuelve { ok: False, error: "..." } si algo falla.
         """
         try:
+            log("INFO", "load_excel", path=path)
             rows, fecha_b2 = core.load_excel(path)
             self._last_excel_path = path
+            self._last_fecha_b2 = fecha_b2
             # Enriquecer las filas aculadas con CIF/Agencia (mejor esfuerzo)
             # y empujarlas a la cola Bleecker automáticamente.
             added = 0
@@ -219,9 +347,22 @@ class Api:
                         g["trip_centers"] = trip_centers
                         g["merch_threshold"] = threshold
 
+            except Exception as _enrich_err:
+                log("WARNING", "load_excel enrich_failed", error=str(_enrich_err))
+            try:
                 added = queue_manager.get_manager().auto_enqueue_from_rows(rows)
-            except Exception:
-                pass
+                if added:
+                    log("INFO", "auto_enqueue", added=added, path=path)
+            except Exception as _eq_err:
+                log("WARNING", "auto_enqueue_failed", error=str(_eq_err))
+            self._rows = rows  # guardar para releer precintos al asignar
+            # Historial de sesiones Excel (máx 3, deduplicar por ruta)
+            _fname = os.path.basename(path)
+            _session = {"path": path, "filename": _fname, "fecha": fecha_b2,
+                        "count": len(rows), "rows": rows}
+            self._excel_sessions = [s for s in self._excel_sessions if s["path"] != path]
+            self._excel_sessions.insert(0, _session)
+            self._excel_sessions = self._excel_sessions[:3]
             return {
                 "ok": True,
                 "rows": rows,
@@ -231,6 +372,7 @@ class Api:
                 "auto_enqueued": added,
             }
         except Exception as e:
+            log_exc("load_excel", e)
             return {"ok": False, "error": str(e), "trace": traceback.format_exc()}
 
     def load_excel_base64(self, filename: str, b64_content: str) -> dict:
@@ -250,13 +392,183 @@ class Api:
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
+    def get_cargas_state(self) -> dict:
+        """Devuelve las filas actuales en memoria sin releer el fichero ni hacer ODBC.
+        Usado por tablet/navegador para sincronizar el estado del supervisor en tiempo real."""
+        if not self._rows:
+            return {"ok": False, "error": "no_file"}
+        return {
+            "ok": True,
+            "rows": self._rows,
+            "filename": os.path.basename(self._last_excel_path) if self._last_excel_path else "",
+            "fecha_b2": self._last_fecha_b2 if hasattr(self, "_last_fecha_b2") else "",
+            "count": len(self._rows),
+        }
+
+    def update_row(self, n: str, patch: dict) -> dict:
+        """Actualiza campos de una fila en memoria. Usado para sincronizar estado
+        (CIF, agencia, estado=done, precintos_data) entre dispositivos en tiempo real."""
+        allowed = {"cif", "agencia", "estado", "precintos_data", "muelle", "playa", "matriculas"}
+        patch = {k: v for k, v in (patch or {}).items() if k in allowed}
+        if not patch:
+            return {"ok": True}
+        n = str(n)
+        for row in self._rows:
+            if str(row.get("n", "")) == n:
+                row.update(patch)
+                return {"ok": True}
+        return {"ok": False, "error": "row_not_found"}
+
     def reload_excel(self) -> dict:
+        # ── SharePoint / Graph API ─────────────────────────────────
+        # Solo si hay un archivo SP activo (seleccionado por el usuario via graph_load_file)
+        if self._graph_server_url:
+            try:
+                gr = _GraphReader()
+                if gr.is_configured():
+                    import tempfile as _tmp, os as _os2
+                    content, filename = gr.download_bytes(self._graph_server_url)
+                    with _tmp.NamedTemporaryFile(suffix=".xlsx", delete=False) as f:
+                        f.write(content)
+                        tmp_path = f.name
+                    try:
+                        saved_path = self._last_excel_path
+                        result = self.load_excel(tmp_path)
+                        self._last_excel_path = saved_path
+                        if result.get("ok"):
+                            result["filename"] = filename
+                            result["source"] = "sharepoint"
+                        return result
+                    finally:
+                        try:
+                            _os2.unlink(tmp_path)
+                        except Exception:
+                            pass
+            except Exception as _ge_err:
+                log("WARNING", "graph_reload_failed", error=str(_ge_err))
+
+        # ── Disco local ───────────────────────────────────────────
         if not self._last_excel_path:
-            return {"ok": False, "error": "No hay archivo previo cargado."}
+            return {"ok": False, "error": "no_file"}
+        if not os.path.exists(self._last_excel_path):
+            # Archivo fue subido por base64 (tablet) y el temporal ya no existe;
+            # devolvemos las filas en memoria para que el UI no pierda estado.
+            if self._rows:
+                return {"ok": True, "rows": self._rows,
+                        "filename": os.path.basename(self._last_excel_path),
+                        "fecha_b2": "", "count": len(self._rows), "auto_enqueued": 0}
+            return {"ok": False, "error": "no_file"}
         if self._picker_open:
             return {"ok": False, "error": "picker_open"}
+        # Comprobar si el archivo está bloqueado (típico de OneDrive sincronizando)
+        try:
+            with open(self._last_excel_path, "rb"):
+                pass
+        except PermissionError:
+            log("WARNING", "reload_excel_locked", path=self._last_excel_path)
+            if self._rows:
+                return {"ok": True, "rows": self._rows,
+                        "filename": os.path.basename(self._last_excel_path),
+                        "fecha_b2": self._last_fecha_b2, "count": len(self._rows), "auto_enqueued": 0}
+            return {"ok": False, "error": "file_locked"}
         core.clear_chf_caches()   # CIF/agencia siempre frescos; TOULIV1 permanece cacheado
         return self.load_excel(self._last_excel_path)
+
+    # ──────────────────────────────────────────────────────────────
+    # Microsoft Graph API — configuración
+    # ──────────────────────────────────────────────────────────────
+    def graph_get_config(self) -> dict:
+        try:
+            r = _GraphReader()
+            return {
+                "ok": True,
+                "config": r.get_config_safe(),
+                "configured": r.is_configured(),
+                "active_file": self._graph_active_name if self._graph_server_url else "",
+            }
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def graph_save_config(self, cfg: dict) -> dict:
+        try:
+            r = _GraphReader()
+            r.save_config(cfg)
+            self._graph_server_url = ""   # resetear al cambiar config
+            self._graph_active_name = ""
+            log("INFO", "graph_config_saved", enabled=cfg.get("enabled"))
+            return {"ok": True, "configured": r.is_configured()}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def graph_test(self) -> dict:
+        """Prueba autenticación + lista los archivos de la carpeta."""
+        try:
+            r = _GraphReader()
+            if not r.is_configured():
+                return {"ok": False, "error": "No configurado o desactivado"}
+            files = r.list_folder_files()
+            return {"ok": True, "files": files, "count": len(files)}
+        except Exception as e:
+            log_exc("graph_test", e)
+            return {"ok": False, "error": str(e)}
+
+    def graph_list_files(self) -> dict:
+        """Lista los .xlsx de la carpeta SharePoint configurada."""
+        try:
+            r = _GraphReader()
+            if not r.is_configured():
+                return {"ok": False, "error": "No configurado"}
+            files = r.list_folder_files()
+            return {"ok": True, "files": files, "active": self._graph_server_url}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def graph_load_file(self, server_url: str) -> dict:
+        """Descarga y carga un Excel de SharePoint por su ServerRelativeUrl."""
+        try:
+            import tempfile as _tmp, os as _os2
+            r = _GraphReader()
+            if not r.is_configured():
+                return {"ok": False, "error": "No configurado"}
+            content, filename = r.download_bytes(server_url)
+            with _tmp.NamedTemporaryFile(suffix=".xlsx", delete=False) as f:
+                f.write(content)
+                tmp_path = f.name
+            try:
+                saved_path = self._last_excel_path
+                result = self.load_excel(tmp_path)
+                self._last_excel_path = saved_path
+                if result.get("ok"):
+                    self._graph_server_url = server_url
+                    self._graph_active_name = filename
+                    result["filename"] = filename
+                    result["source"] = "sharepoint"
+                    log("INFO", "graph_load_file", file=filename)
+                return result
+            finally:
+                try:
+                    _os2.unlink(tmp_path)
+                except Exception:
+                    pass
+        except Exception as e:
+            log_exc("graph_load_file", e)
+            return {"ok": False, "error": str(e)}
+
+    def graph_download_b64(self, server_url: str) -> dict:
+        """Devuelve el contenido de un archivo SP como base64 (para apps web externas)."""
+        try:
+            r = _GraphReader()
+            if not r.is_configured():
+                return {"ok": False, "error": "No configurado"}
+            content, filename = r.download_bytes(server_url)
+            return {
+                "ok": True,
+                "filename": filename,
+                "content": base64.b64encode(content).decode("ascii"),
+            }
+        except Exception as e:
+            log_exc("graph_download_b64", e)
+            return {"ok": False, "error": str(e)}
 
     # ──────────────────────────────────────────────────────────────
     # ODBC: lookup CIF/Agencia
@@ -366,10 +678,14 @@ class Api:
 
     def app_info(self) -> dict:
         return {
-            "version": "3.0",
+            "version": "6.0",
             "name": "PULSO",
             "company": "Garvasa",
             "platform": os.name,
+            "ip_lan": self._ip_lan,
+            "port": self._port,
+            "supervisor_url": f"http://{self._ip_lan}:{self._port}/index.html",
+            "loader_url": f"http://{self._ip_lan}:{self._port}/index.html?mode=loader",
         }
 
     # ──────────────────────────────────────────────────────────────
@@ -393,7 +709,30 @@ class Api:
     def queue_enqueue_manual(self, row: dict, urgente: bool = False) -> dict:
         """Añadir manualmente a la cola desde el botón del supervisor."""
         try:
-            item = queue_manager.get_manager().manual_enqueue(row or {}, urgente=bool(urgente))
+            row = dict(row or {})
+            # CIF/agencia por matrícula si el supervisor no los rellenó
+            if not row.get("cif"):
+                tractora = (row.get("tractora") or row.get("matriculas", "").split("/")[0]).strip()
+                if tractora:
+                    try:
+                        cif, agencia = core.odbc_lookup_chf(tractora)
+                        row["cif"] = cif or ""
+                        if not row.get("agencia"):
+                            row["agencia"] = agencia or ""
+                    except Exception:
+                        pass
+            # Pales disponibles
+            if row.get("numsup_count") is None and row.get("cod_centro"):
+                try:
+                    tipo_viaje = row.get("tipo_viaje", "ambiente")
+                    es_ambiente = tipo_viaje == "ambiente"
+                    numsup = core.odbc_count_gesupej(row["cod_centro"], ambiente=es_ambiente)
+                    row["numsup_count"] = numsup
+                    if row.get("combined_count") is None:
+                        row["combined_count"] = numsup
+                except Exception:
+                    pass
+            item = queue_manager.get_manager().manual_enqueue(row, urgente=bool(urgente))
             return {"ok": True, "item": item}
         except Exception as e:
             return {"ok": False, "error": str(e), "trace": traceback.format_exc()}
@@ -422,10 +761,17 @@ class Api:
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
-    def queue_reset_queued(self) -> dict:
-        """Borra todos los items pendientes (queued y pending_merch) para poder recargar el Excel."""
+    def queue_reset_queued(self, queue_type: str = None) -> dict:
+        """Borra los items pendientes (queued y pending_merch) para poder recargar el Excel.
+        Si se indica queue_type ('ambiente'/'refrigerado'), solo afecta a esa cola."""
         try:
-            return queue_manager.get_manager().reset_queued()
+            return queue_manager.get_manager().reset_queued(queue_type)
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def queue_change_queue_type(self, item_id: str, new_type: str) -> dict:
+        try:
+            return queue_manager.get_manager().change_queue_type(item_id, new_type)
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
@@ -440,6 +786,15 @@ class Api:
         """Guarda el comentario del supervisor para un item de la cola."""
         try:
             return queue_manager.get_manager().set_comment(item_id, str(comment or ""))
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def queue_set_supervisor_files(self, item_id: str, files: list) -> dict:
+        """Guarda los archivos adjuntos del supervisor (max 5, base64) en el item."""
+        try:
+            files = (files or [])[:5]
+            queue_manager.get_manager().update_item_fields(item_id, {"supervisor_files": files})
+            return {"ok": True, "count": len(files)}
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
@@ -478,6 +833,20 @@ class Api:
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
+    def queue_set_load_start(self, item_id: str, loader_id: str) -> dict:
+        """Registra el inicio de la carga (timestamp pulsado por el cargador)."""
+        try:
+            return queue_manager.get_manager().set_load_start(item_id, str(loader_id or ""))
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def queue_set_load_end(self, item_id: str, loader_id: str) -> dict:
+        """Registra el fin de la carga (timestamp pulsado por el cargador)."""
+        try:
+            return queue_manager.get_manager().set_load_end(item_id, str(loader_id or ""))
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
     def queue_update_ruta(self, item_id: str, ruta_carga: str) -> dict:
         """Recalcula numsup con una ruta manual y actualiza el item de la cola."""
         try:
@@ -507,6 +876,85 @@ class Api:
             return {"ok": False, "error": str(e)}
 
     # ──────────────────────────────────────────────────────────────
+    # COLA BLEECKER — helpers internos
+    # ──────────────────────────────────────────────────────────────
+    def _enrich_qr_if_empty(self, item: dict) -> None:
+        """Si el item no tiene CIF o agencia, intenta rellenarlos por ODBC y
+        regenera el QR PNG. Se llama al asignar la carga al cargador."""
+        if not item:
+            return
+        cif = (item.get("cif") or "").strip()
+        agencia = (item.get("agencia") or "").strip()
+        if cif and agencia:
+            return  # ya completo
+        tractora = (item.get("tractora") or item.get("matriculas", "").split("/")[0]).strip()
+        if not tractora:
+            return
+        try:
+            new_cif, new_agencia = core.odbc_lookup_chf(tractora)
+        except Exception:
+            return
+        updated: dict = {}
+        if new_cif and not cif:
+            item["cif"] = new_cif
+            updated["cif"] = new_cif
+        if new_agencia and not agencia:
+            item["agencia"] = new_agencia
+            updated["agencia"] = new_agencia
+        if not updated:
+            return
+        # Regenerar QR con los datos nuevos
+        try:
+            import json as _json, base64 as _b64
+            compact = item.get("qr_payload_compact", "")
+            if compact:
+                payload = _json.loads(compact)
+                payload["C"] = item["cif"]
+                payload["E"] = item["agencia"]
+                compact = _json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+                png_bytes = core.make_qr_png(compact)
+                item["qr_png_b64"] = "data:image/png;base64," + _b64.b64encode(png_bytes).decode()
+                item["qr_payload_compact"] = compact
+                updated["qr_png_b64"] = item["qr_png_b64"]
+                updated["qr_payload_compact"] = compact
+        except Exception:
+            pass
+        try:
+            queue_manager.get_manager().update_item_fields(item["id"], updated)
+        except Exception:
+            pass
+
+    def _refresh_precintos(self, item: dict) -> bool:
+        """Actualiza precintos del item desde las filas del Excel en memoria.
+        El QR no incluye precintos (el campo "P" es para otra cosa), así que
+        solo se actualiza la lista para mostrar en la app del cargador.
+        Devuelve True si hubo cambios."""
+        self._enrich_qr_if_empty(item)
+        if not item or not self._rows:
+            return False
+        viaje_n = str(item.get("viaje_n", "")).strip()
+        matching = [r for r in self._rows if str(r.get("n", "")).strip() == viaje_n]
+        if not matching:
+            return False
+        fresh = []
+        seen_prec = set()
+        for r in matching:
+            for p in (r.get("precintos_data") or []):
+                key = (p.get("centro", ""), p.get("precinto", ""))
+                if key not in seen_prec:
+                    seen_prec.add(key)
+                    fresh.append(p)
+        current = item.get("precintos") or []
+        if fresh == current:
+            return False
+        item["precintos"] = fresh
+        try:
+            queue_manager.get_manager().update_item_fields(item["id"], {"precintos": fresh})
+        except Exception:
+            pass
+        return True
+
+    # ──────────────────────────────────────────────────────────────
     # COLA BLEECKER — Cargador
     # ──────────────────────────────────────────────────────────────
     def loader_login(self, pin: str) -> dict:
@@ -522,40 +970,74 @@ class Api:
     def loader_current(self, loader_id: str) -> dict:
         """Carga asignada al cargador (si la hay) sin asignar otra."""
         try:
-            item = queue_manager.get_manager().get_current_for(loader_id)
-            counts = queue_manager.get_manager().snapshot()["counts"]
-            return {"ok": True, "item": item, "queued_count": counts["queued"]}
+            mgr = queue_manager.get_manager()
+            item = mgr.get_current_for(loader_id)
+            snap = mgr.snapshot()
+            counts = snap["counts"]
+            loader = next((l for l in snap["loaders"] if l["id"] == loader_id), None)
+            is_refri = (loader or {}).get("queue_type") == "refrigerado"
+            queued_count = counts["queued_refr"] if is_refri else counts["queued"]
+            return {"ok": True, "item": item, "queued_count": queued_count}
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
-    def loader_request_next(self, loader_id: str) -> dict:
-        """Pide la siguiente carga. Si ya tiene asignada, devuelve esa."""
+    def loader_refresh_precintos(self, loader_id: str) -> dict:
+        """Vuelve a consultar el Excel para la carga en curso del cargador,
+        por si se han añadido precintos mientras la carga estaba en marcha."""
         try:
             mgr = queue_manager.get_manager()
-            current = mgr.get_current_for(loader_id)
-            if current:
-                counts = mgr.snapshot()["counts"]
-                return {"ok": True, "item": current, "queued_count": counts["queued"], "already_assigned": True}
-            item = mgr.pick_next_for(loader_id)
-            counts = mgr.snapshot()["counts"]
-            return {"ok": True, "item": item, "queued_count": counts["queued"]}
+            item = mgr.get_current_for(loader_id)
+            if not item:
+                return {"ok": False, "error": "No hay carga asignada"}
+            changed = self._refresh_precintos(item)
+            return {"ok": True, "item": item, "changed": changed}
         except Exception as e:
             return {"ok": False, "error": str(e), "trace": traceback.format_exc()}
 
-    def loader_finish(self, loader_id: str, item_id: str) -> dict:
+    def loader_request_next(self, loader_id: str) -> dict:
+        """Pide la siguiente carga. Si ya tiene asignada, devuelve esa.
+        En ambos casos refresca los precintos desde el Excel en memoria."""
+        try:
+            mgr = queue_manager.get_manager()
+            current = mgr.get_current_for(loader_id)
+            snap = mgr.snapshot()
+            counts = snap["counts"]
+            loader = next((l for l in snap["loaders"] if l["id"] == loader_id), None)
+            is_refri = (loader or {}).get("queue_type") == "refrigerado"
+            queued_count = counts["queued_refr"] if is_refri else counts["queued"]
+            if current:
+                self._refresh_precintos(current)
+                return {"ok": True, "item": current, "queued_count": queued_count, "already_assigned": True}
+            item = mgr.pick_next_for(loader_id)
+            if item:
+                self._refresh_precintos(item)
+            snap2 = mgr.snapshot()
+            counts2 = snap2["counts"]
+            queued_count2 = counts2["queued_refr"] if is_refri else counts2["queued"]
+            return {"ok": True, "item": item, "queued_count": queued_count2}
+        except Exception as e:
+            return {"ok": False, "error": str(e), "trace": traceback.format_exc()}
+
+    def loader_finish(self, loader_id: str, item_id: str, checklist: dict = None, photos: list = None) -> dict:
         """Marca como completada y asigna automáticamente la siguiente."""
         try:
             mgr = queue_manager.get_manager()
-            res = mgr.finish(item_id, loader_id)
+            res = mgr.finish(item_id, loader_id, checklist=checklist, photos=photos)
             if not res.get("ok"):
                 return res
             next_item = mgr.pick_next_for(loader_id)
-            counts = mgr.snapshot()["counts"]
+            if next_item:
+                self._refresh_precintos(next_item)
+            snap = mgr.snapshot()
+            counts = snap["counts"]
+            loader = next((l for l in snap["loaders"] if l["id"] == loader_id), None)
+            is_refri = (loader or {}).get("queue_type") == "refrigerado"
+            queued_count = counts["queued_refr"] if is_refri else counts["queued"]
             return {
                 "ok": True,
                 "completed": res["completed"],
                 "next": next_item,
-                "queued_count": counts["queued"],
+                "queued_count": queued_count,
             }
         except Exception as e:
             return {"ok": False, "error": str(e), "trace": traceback.format_exc()}
@@ -565,6 +1047,36 @@ class Api:
         try:
             mgr = queue_manager.get_manager()
             return mgr.upsert_loader({"id": loader_id, "muelle_actual": str(muelle)})
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def get_excel_sessions(self) -> dict:
+        """Devuelve el historial de Excels cargados en esta sesión (sin las filas)."""
+        return {"ok": True, "sessions": [
+            {"path": s["path"], "filename": s["filename"], "fecha": s["fecha"],
+             "count": s["count"], "active": s["path"] == self._last_excel_path}
+            for s in self._excel_sessions
+        ]}
+
+    def switch_excel_session(self, idx: int) -> dict:
+        """Cambia a otro Excel cargado en memoria y devuelve sus filas."""
+        try:
+            idx = int(idx)
+            if not (0 <= idx < len(self._excel_sessions)):
+                return {"ok": False, "error": "Sesión no encontrada"}
+            s = self._excel_sessions[idx]
+            self._rows = s["rows"]
+            self._last_excel_path = s["path"]
+            return {"ok": True, "rows": s["rows"], "filename": s["filename"],
+                    "fecha": s["fecha"], "count": s["count"]}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def get_audit_log(self, limit: int = 100) -> dict:
+        """Devuelve el historial de actividad de asignaciones."""
+        try:
+            log = queue_manager.get_manager().get_audit_log(limit)
+            return {"ok": True, "log": log}
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
@@ -594,9 +1106,23 @@ class Api:
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
+    def loader_import_json(self) -> dict:
+        """Importar cargadores desde bleecker_loaders.json (migración manual)."""
+        try:
+            return queue_manager.get_manager().import_loaders_from_json()
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
     def get_odbc_diagnostics(self) -> dict:
         """Devuelve el log de operaciones ODBC recientes para diagnóstico."""
         try:
             return {"ok": True, "log": core.get_odbc_log()}
         except Exception as e:
             return {"ok": False, "error": str(e), "log": []}
+
+    def get_debug_log(self, lines: int = 200) -> dict:
+        """Devuelve las últimas N líneas del fichero de log de ejecución."""
+        try:
+            return {"ok": True, "lines": get_log_lines(int(lines)), "path": str(LOG_FILE)}
+        except Exception as e:
+            return {"ok": False, "error": str(e), "lines": []}

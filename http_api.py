@@ -14,6 +14,8 @@ import json
 import traceback
 from http.server import SimpleHTTPRequestHandler
 
+from app_logger import log, log_exc
+
 
 # Lista blanca de métodos invocables por HTTP (los necesarios para la vista cargador
 # y la consulta de cola; los diálogos nativos como pick_excel se excluyen).
@@ -22,10 +24,14 @@ ALLOWED_METHODS = {
     "loader_login",
     "loader_current",
     "loader_request_next",
+    "loader_refresh_precintos",
     "loader_finish",
     "loader_set_muelle",
-    # Cargas (supervisor desde navegador)
+    # Cargas (supervisor desde navegador o tablet)
     "load_excel_base64",
+    "reload_excel",
+    "lookup_chf",
+    "generate_word_and_print",
     # Cola (supervisor, lectura/escritura)
     "queue_snapshot",
     "queue_enqueue_manual",
@@ -33,6 +39,7 @@ ALLOWED_METHODS = {
     "queue_reassign",
     "queue_set_urgent",
     "queue_set_comment",
+    "queue_set_supervisor_files",
     "queue_force_queued",
     "queue_send_to_pending_merch",
     "queue_reset_done",
@@ -42,13 +49,30 @@ ALLOWED_METHODS = {
     "queue_unblock",
     "queue_assign_helper",
     "queue_remove_helper",
+    "queue_set_load_start",
+    "queue_set_load_end",
+    "queue_change_queue_type",
     # Diagnóstico
     "get_odbc_diagnostics",
+    "get_debug_log",
     # Gestión de cargadores (supervisor)
     "loader_upsert",
     "loader_remove",
     # Útiles desde móvil (lectura)
     "app_info",
+    "get_cargas_state",
+    "update_row",
+    # Historial Excel y actividad
+    "get_excel_sessions",
+    "switch_excel_session",
+    "get_audit_log",
+    # Microsoft 365 / SharePoint
+    "graph_get_config",
+    "graph_save_config",
+    "graph_test",
+    "graph_list_files",
+    "graph_load_file",
+    "graph_download_b64",
 }
 
 
@@ -102,6 +126,7 @@ def make_handler(api, web_dir: str):
                 result = method(*args, **kwargs)
                 self._json(200, result)
             except Exception as e:
+                log_exc(f"HTTP API {method_name}", e)
                 self._json(500, {
                     "ok": False,
                     "error": str(e),

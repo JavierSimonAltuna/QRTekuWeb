@@ -16,3 +16,9 @@ QR_WORDS/
 # IDE
 .vscode/
 .idea/
+
+# Configuración local con credenciales (no subir)
+odbc_config.json
+graph_config.json
+*.db
+*.log

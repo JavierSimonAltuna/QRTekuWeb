@@ -1,0 +1,5 @@
+{
+  "dsn": "NOMBRE_DSN_ODBC",
+  "uid": "USUARIO_AS400",
+  "pwd": "CONTRASEÑA_AS400"
+}

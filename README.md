@@ -79,7 +79,11 @@ Cada método de `Api` (en `api.py`) está disponible como `window.pywebview.api.
    - Pega tu `export_to_word_and_print` dentro de `generate_word_and_print`.
    - Pega tu carga de Excel + detección de fecha B2 + columna precinto dentro de `load_excel`.
 2. **Ajusta las constantes** al inicio de `qr_teku_core.py`:
-   - `ODBC_DSN`, `ODBC_UID`, `ODBC_PWD`, `TABLE_NAME`, `TABLE_CHF_PATH`, `LOGO_PATH`, `SAVE_DIR`.
+   - `TABLE_NAME`, `TABLE_CHF_PATH`, `LOGO_PATH`, `SAVE_DIR`.
+   - Las credenciales ODBC **no van en el código**: copia `odbc_config.example.json` a `odbc_config.json`
+     (junto a `main.py` en desarrollo y junto a `Pulso.exe` en producción; `build.bat` lo copia a `dist\`)
+     o define las variables de entorno `PULSO_ODBC_DSN`, `PULSO_ODBC_UID` y `PULSO_ODBC_PWD`.
+     `odbc_config.json` está en `.gitignore`.
 3. **Prueba** con `python main.py` y carga un Excel real.
 4. **Genera el `.exe`** con `build.bat`.
 

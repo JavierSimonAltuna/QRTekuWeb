@@ -12,6 +12,18 @@ const fmtTime = (iso) => {
   } catch (_) { return ""; }
 };
 
+const CHECKLIST_ITEMS = [
+  { key: "puertas",        label: "Puertas del remolque en buen estado" },
+  { key: "suciedad_suelo", label: "Suciedad en el suelo" },
+  { key: "suciedad_pared", label: "Suciedad en paredes/techo" },
+  { key: "olores",         label: "Olores" },
+  { key: "humedad_hongos", label: "Humedad / hongos" },
+  { key: "plagas",         label: "Plagas" },
+  { key: "desperfectos",   label: "Desperfectos en paredes/techo" },
+  { key: "apto_alimentaria", label: "Remolque apto para carga alimentaria" },
+  { key: "temperatura",    label: "Temperatura correcta (solo refrigerado)" },
+];
+
 // ───────────────────────────────────────────────────────────────
 // App raíz
 // ───────────────────────────────────────────────────────────────
@@ -24,11 +36,16 @@ const LoaderApp = () => {
   });
   const [screen, setScreen] = useState(loader ? "loading_or_waiting" : "login");
   // assigned | waiting | confirming | completing | requesting
+  const screenRef = useRef(screen);
+  screenRef.current = screen;
   const [item, setItem] = useState(null);
   const [queuedCount, setQueuedCount] = useState(0);
   const [completedInfo, setCompletedInfo] = useState(null);
   const [requesting, setRequesting] = useState(false);
+  const [refreshingPrec, setRefreshingPrec] = useState(false);
   const [toast, setToast] = useState(null);
+  const [pendingChecklist, setPendingChecklist] = useState(null);
+  const [pendingPhotos, setPendingPhotos] = useState([]);
 
   const showToast = (text) => {
     setToast(text);
@@ -46,6 +63,9 @@ const LoaderApp = () => {
 
   const pollCurrent = async () => {
     if (!loader) return;
+    // No interferir mientras el cargador está confirmando/finalizando una carga:
+    // sobreescribir la pantalla aquí cerraría el diálogo de confirmación.
+    if (screenRef.current === "confirming" || screenRef.current === "completing") return;
     try {
       const r = await window.api.call("loader_current", loader.id);
       if (r.ok) {
@@ -90,15 +110,39 @@ const LoaderApp = () => {
     setRequesting(false);
   };
 
-  const handleFinalize = () => setScreen("confirming");
-  const handleCancelConfirm = () => setScreen("assigned");
+  const handleRefreshPrecintos = async () => {
+    if (!loader || refreshingPrec) return;
+    setRefreshingPrec(true);
+    try {
+      const r = await window.api.call("loader_refresh_precintos", loader.id);
+      if (r.ok) {
+        setItem(r.item);
+        showToast(r.changed ? "Precintos actualizados" : "Sin cambios en precintos");
+      } else {
+        showToast(r.error || "Error al consultar precintos");
+      }
+    } catch (e) {
+      showToast("Error: " + (e.message || e));
+    }
+    setRefreshingPrec(false);
+  };
+
+  const handleFinalize = async (checklist, photos) => {
+    if (item && item.source === "manual" && item.load_start_at && !item.load_end_at) {
+      await handleSetLoadEnd();
+    }
+    setPendingChecklist(checklist || null);
+    setPendingPhotos(photos || []);
+    setScreen("confirming");
+  };
+  const handleCancelConfirm = () => { setPendingChecklist(null); setPendingPhotos([]); setScreen("assigned"); };
 
   const handleConfirmFinish = async () => {
     if (!loader || !item) return;
     setCompletedInfo({ muelle: item.muelle, time: new Date().toLocaleTimeString("es-ES", { hour12: false }) });
     setScreen("completing");
     try {
-      const r = await window.api.call("loader_finish", loader.id, item.id);
+      const r = await window.api.call("loader_finish", loader.id, item.id, pendingChecklist || null, pendingPhotos.length ? pendingPhotos : null);
       if (r.ok) {
         // Pequeña pausa para mostrar la animación, luego asignar siguiente
         setTimeout(() => {
@@ -121,6 +165,24 @@ const LoaderApp = () => {
       showToast("Error: " + (e.message || e));
       setScreen("assigned");
     }
+  };
+
+  const handleSetLoadStart = async () => {
+    if (!item || !loader) return;
+    try {
+      const r = await window.api.call("queue_set_load_start", item.id, loader.id);
+      if (r.ok) setItem(prev => ({ ...prev, load_start_at: r.load_start_at }));
+      else showToast("Error al registrar inicio: " + (r.error || ""));
+    } catch (e) { showToast("Error: " + (e.message || e)); }
+  };
+
+  const handleSetLoadEnd = async () => {
+    if (!item || !loader) return;
+    try {
+      const r = await window.api.call("queue_set_load_end", item.id, loader.id);
+      if (r.ok) setItem(prev => ({ ...prev, load_end_at: r.load_end_at }));
+      else showToast("Error al registrar fin: " + (r.error || ""));
+    } catch (e) { showToast("Error: " + (e.message || e)); }
   };
 
   const handleLogout = () => {
@@ -149,6 +211,11 @@ const LoaderApp = () => {
           queuedCount={queuedCount}
           loader={loader}
           onFinalize={handleFinalize}
+          onRefreshPrecintos={handleRefreshPrecintos}
+          refreshingPrec={refreshingPrec}
+          onLogout={handleLogout}
+          onSetLoadStart={handleSetLoadStart}
+          onSetLoadEnd={handleSetLoadEnd}
         />
       )}
       {screen === "confirming" && item && (
@@ -159,7 +226,7 @@ const LoaderApp = () => {
         />
       )}
       {screen === "completing" && (
-        <CompleteScreen info={completedInfo} queuedCount={queuedCount} />
+        <CompleteScreen info={completedInfo} queuedCount={queuedCount} onLogout={handleLogout} />
       )}
 
       {toast && <Toast text={toast} />}
@@ -196,7 +263,7 @@ const LoginScreen = ({ onLogin }) => {
         />
         <div style={{ display: "none", flexDirection: "column", alignItems: "center", gap: 6 }}>
           <div style={LS.loginLogo}>P</div>
-          <div style={LS.loginBrand}>PULSO</div>
+          <div style={LS.loginBrand}>PULSO 6.0</div>
         </div>
         <div style={LS.loginSubtitle}>App Cargador · Bleecker</div>
       </div>
@@ -273,8 +340,48 @@ const WaitingScreen = ({ loader, queuedCount, requesting, onRequest, onLogout })
 // ───────────────────────────────────────────────────────────────
 // Carga asignada (la pantalla principal del cargador)
 // ───────────────────────────────────────────────────────────────
-const AssignedScreen = ({ item, queuedCount, loader, onFinalize }) => {
+const AssignedScreen = ({ item, queuedCount, loader, onFinalize, onRefreshPrecintos, refreshingPrec, onLogout, onSetLoadStart, onSetLoadEnd }) => {
   const tipoRefr = item.tipo_carga === "REFRIGERADO";
+  const [checklist, setChecklist] = useState(() =>
+    Object.fromEntries(CHECKLIST_ITEMS.map(({ key }) => [
+      key,
+      key === "puertas" || key === "apto_alimentaria" ? true : false,
+    ]))
+  );
+  const toggleCheck = (key, val) => setChecklist(prev => ({ ...prev, [key]: val }));
+  const [photos, setPhotos] = useState([]);
+  const [supLightbox, setSupLightbox] = useState(null);
+  const fileInputRef = useRef(null);
+  const distinctPlayas  = new Set((item.precintos || []).map(p => p.playa).filter(Boolean));
+  const distinctDestinos = new Set((item.precintos || []).map(p => p.centro).filter(Boolean));
+  const isCombinedTrip = item.is_combined ||
+    (item.trip_destinos && item.trip_destinos.length > 1) ||
+    distinctDestinos.size > 1;
+  // Mostrar playa por precinto si las playas son distintas O si es viaje combinado con alguna playa
+  const showPlayaPerPrec = distinctPlayas.size > 1 || (isCombinedTrip && distinctPlayas.size > 0);
+
+  const handlePhotoCapture = (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    e.target.value = "";
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const img = new Image();
+      img.onload = () => {
+        const MAX = 800;
+        let w = img.width, h = img.height;
+        if (w > h && w > MAX) { h = Math.round(h * MAX / w); w = MAX; }
+        else if (h > MAX) { w = Math.round(w * MAX / h); h = MAX; }
+        const canvas = document.createElement("canvas");
+        canvas.width = w; canvas.height = h;
+        canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+        const b64 = canvas.toDataURL("image/jpeg", 0.72);
+        setPhotos(prev => prev.length < 3 ? [...prev, b64] : prev);
+      };
+      img.src = ev.target.result;
+    };
+    reader.readAsDataURL(file);
+  };
   return (
     <div style={LS.assignRoot}>
       {/* ─── Top bar ─── */}
@@ -289,6 +396,7 @@ const AssignedScreen = ({ item, queuedCount, loader, onFinalize }) => {
           <span style={LS.topBarTicket}>#{item.id}</span>
           <span style={LS.topBarSep}>·</span>
           <span style={LS.topBarQueue}>{queuedCount} en cola</span>
+          <button onClick={onLogout} style={LS.waitLogout}>Cerrar sesión</button>
         </div>
       </div>
 
@@ -298,16 +406,24 @@ const AssignedScreen = ({ item, queuedCount, loader, onFinalize }) => {
         <div style={LS.muelleCard}>
           <div style={LS.muelleHeadRow}>
             <span style={LS.muelleLabel}>MUELLE</span>
-            <span style={LS.muellePill}>P-{item.playa ? Math.ceil((parseInt(item.playa, 10) || 0) / 100) || 1 : 1}</span>
+            <span style={{
+              ...LS.muellePill,
+              background: tipoRefr ? "#0ea5e9" : "#fafaf9",
+              color: tipoRefr ? "#fff" : "#0c0a09",
+            }}>
+              {tipoRefr ? "❄ REFR" : `P-${item.playa ? Math.ceil((parseInt(item.playa, 10) || 0) / 100) || 1 : 1}`}
+            </span>
           </div>
-          {/* Viaje combinado: mostrar todos los centros */}
-          {item.is_combined && item.trip_destinos && item.trip_destinos.length > 1 && (
+          {isCombinedTrip && (
             <div style={{
               fontSize: 10.5, fontWeight: 700, color: "#6d28d9",
               background: "#f5f3ff", borderRadius: 6, padding: "6px 10px",
               letterSpacing: 0.5, marginBottom: 6,
             }}>
-              VIAJE COMBINADO: {item.trip_destinos.join(" → ")}
+              VIAJE COMBINADO:{" "}
+              {(item.trip_destinos && item.trip_destinos.length > 1)
+                ? item.trip_destinos.join(" → ")
+                : [...distinctDestinos].join(" → ")}
             </div>
           )}
           <div style={LS.muelleRow}>
@@ -317,18 +433,17 @@ const AssignedScreen = ({ item, queuedCount, loader, onFinalize }) => {
                 <div style={LS.muelleMetaLabel}>PLAYA</div>
                 <div style={LS.muelleMetaValue}>{item.playa || "—"}</div>
               </div>
-              <div style={LS.muelleMetaRow}>
-                <div style={LS.muelleMetaLabel}>SALIDA</div>
-                <div style={LS.muelleMetaValue}>{item.hora_salida || "—"}</div>
-              </div>
             </div>
           </div>
+          {item.source === "manual" && item.destino && (
+            <div style={{ fontSize: 15, fontWeight: 700, color: "#fafaf9", letterSpacing: -0.3, marginBottom: 8, marginTop: 2 }}>
+              {item.destino.toUpperCase()}
+            </div>
+          )}
           <div style={LS.muelleFoot}>
             <span style={LS.muelleFootKey}>TRACTORA</span> <span style={LS.muelleFootVal}>{item.tractora || "—"}</span>
             <span style={LS.muelleFootSep}>·</span>
             <span style={LS.muelleFootKey}>REMOLQUE</span> <span style={LS.muelleFootVal}>{item.remolque || "—"}</span>
-            <span style={LS.muelleFootSep}>·</span>
-            <span style={LS.muelleFootKey}>CAM</span> <span style={LS.muelleFootVal}>{(item.cam || "").toString().padStart(3, "0")}</span>
             {item.cod_centro && (
               <>
                 <span style={LS.muelleFootSep}>·</span>
@@ -338,19 +453,16 @@ const AssignedScreen = ({ item, queuedCount, loader, onFinalize }) => {
           </div>
         </div>
 
-        {/* ─── Comentario del supervisor ─── */}
-        {item.comment && (
-          <div style={LS.commentCard}>
-            <div style={LS.commentHead}>
-              <span style={LS.commentIcon}>📌</span>
-              <span style={LS.commentLabel}>NOTA DEL SUPERVISOR</span>
-            </div>
-            <div style={LS.commentText}>{item.comment}</div>
+        {/* ─── Aviso lanzadera (cargas manuales) ─── */}
+        {item.source === "manual" && (item.destino || "").toUpperCase().includes("LANZADERA") && (
+          <div style={{ background: "#fef9c3", border: "1px solid #fde047", borderRadius: 10, padding: "12px 16px", fontSize: 13, color: "#854d0e", display: "flex", gap: 10, alignItems: "flex-start", margin: "0 0 4px" }}>
+            <span style={{ fontSize: 20 }}>⚠️</span>
+            <span><b>Carga de lanzadera:</b> Acuda al supervisor de carga para obtener el papel de lanzaderas.</span>
           </div>
         )}
 
-        {/* ─── QR card ─── */}
-        <div style={LS.qrCard}>
+        {/* ─── QR card (solo cargas no manuales) ─── */}
+        {item.source !== "manual" && <div style={LS.qrCard}>
           <div style={LS.qrCardHead}>
             <span style={LS.qrCardKicker}>CARGA TEKU · CÓDIGO BLEECKER</span>
             <span style={{
@@ -374,13 +486,132 @@ const AssignedScreen = ({ item, queuedCount, loader, onFinalize }) => {
             <div style={LS.qrFootL}>{item.agencia || ""} {item.cif ? ` · CIF ${item.cif}` : ""}</div>
             <div style={LS.qrFootR}>{(item.queued_at || "").replace("T", " ").slice(0, 16)}</div>
           </div>
-        </div>
+        </div>}
+
+        {/* ─── Comentario del supervisor ─── */}
+        {item.comment && (
+          <div style={LS.commentCard}>
+            <div style={LS.commentHead}>
+              <span style={LS.commentIcon}>📌</span>
+              <span style={LS.commentLabel}>NOTA DEL SUPERVISOR</span>
+            </div>
+            <div style={LS.commentText}>{item.comment}</div>
+          </div>
+        )}
+
+        {/* ─── Archivos adjuntos del supervisor (solo cargas manuales) ─── */}
+        {item.source === "manual" && (item.supervisor_files || []).length > 0 && (
+          <div style={LS.supFilesCard}>
+            {supLightbox && (
+              <div
+                onClick={() => setSupLightbox(null)}
+                style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.88)", zIndex: 99999, display: "flex", alignItems: "center", justifyContent: "center", cursor: "zoom-out" }}
+              >
+                <img src={supLightbox} alt="adjunto" style={{ maxWidth: "92vw", maxHeight: "92vh", borderRadius: 8 }} />
+              </div>
+            )}
+            <div style={LS.supFilesHead}>
+              <span style={{ fontSize: 13 }}>📎</span>
+              <span style={LS.supFilesLabel}>ARCHIVOS DEL SUPERVISOR</span>
+            </div>
+            <div style={LS.supFilesRow}>
+              {(item.supervisor_files || []).map((f, i) => {
+                const src = `data:${f.type};base64,${f.data}`;
+                const isImg = f.type && f.type.startsWith("image/");
+                return isImg ? (
+                  <img
+                    key={i}
+                    src={src}
+                    alt={f.name}
+                    style={LS.supThumb}
+                    onClick={() => setSupLightbox(src)}
+                  />
+                ) : (
+                  <a
+                    key={i}
+                    href={src}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={LS.supFileLink}
+                  >
+                    <span style={{ fontSize: 22 }}>📄</span>
+                    <span style={{ fontSize: 10, marginTop: 2, color: "#57534e", textAlign: "center", wordBreak: "break-all", maxWidth: 64 }}>
+                      {f.name}
+                    </span>
+                  </a>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* ─── Ruta y palés ─── */}
+        {(() => {
+          const isManual = item.source === "manual";
+          const ruta  = isManual ? (item.ruta  || null) : (item.ruta_carga  != null && item.ruta_carga  !== "" ? item.ruta_carga  : null);
+          const pales = isManual ? (item.pallets || null) : (item.numsup_count != null ? item.numsup_count : null);
+          if (!ruta && (pales == null || pales === "")) return null;
+          return (
+            <div style={LS.infoCard}>
+              {ruta != null && ruta !== "" && (
+                <div style={LS.infoRow}>
+                  <span style={LS.infoLabel}>RUTA</span>
+                  <span style={LS.infoValue}>{ruta}</span>
+                </div>
+              )}
+              {pales != null && pales !== "" && (
+                <div style={LS.infoRow}>
+                  <span style={LS.infoLabel}>PALÉS</span>
+                  <span style={LS.infoValue}>{pales}</span>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* ─── Trazabilidad: inicio / fin carga (solo cargas manuales) ─── */}
+        {item.source === "manual" && !isCombinedTrip && (
+          <div style={LS.timeCard}>
+            <div style={LS.timeCardLabel}>TRAZABILIDAD DE CARGA</div>
+            <div style={LS.timeRow}>
+              <button
+                onClick={onSetLoadStart}
+                disabled={!!item.load_start_at}
+                style={{
+                  ...LS.timeBtn,
+                  background: item.load_start_at ? "#dcfce7" : "#dc2626",
+                  color: item.load_start_at ? "#166534" : "#fff",
+                  cursor: item.load_start_at ? "default" : "pointer",
+                }}
+              >
+                {item.load_start_at ? `✓ ${fmtTime(item.load_start_at)}` : "▶ INICIO CARGA"}
+              </button>
+              <button
+                onClick={onSetLoadEnd}
+                disabled={!item.load_start_at || !!item.load_end_at}
+                style={{
+                  ...LS.timeBtn,
+                  background: item.load_end_at ? "#dcfce7" : (!item.load_start_at ? "#e7e5e4" : "#1d4ed8"),
+                  color: item.load_end_at ? "#166534" : (!item.load_start_at ? "#a8a29e" : "#fff"),
+                  cursor: (!item.load_start_at || item.load_end_at) ? "default" : "pointer",
+                }}
+              >
+                {item.load_end_at ? `✓ ${fmtTime(item.load_end_at)}` : "■ FIN CARGA"}
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* ─── Precintos ─── */}
         <div style={LS.precSec}>
           <div style={LS.precHead}>
             <div style={LS.precTitle}>Precintos</div>
-            <div style={LS.precCount}>{(item.precintos || []).length} PRECINTO{(item.precintos || []).length !== 1 ? "S" : ""}</div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <div style={LS.precCount}>{(item.precintos || []).length} PRECINTO{(item.precintos || []).length !== 1 ? "S" : ""}</div>
+              <button onClick={onRefreshPrecintos} disabled={refreshingPrec} style={LS.precRefreshBtn} title="Comprobar si hay nuevos precintos">
+                {refreshingPrec ? "…" : "↻"}
+              </button>
+            </div>
           </div>
           <div style={LS.precList}>
             {(item.precintos || []).map((p, i) => (
@@ -390,6 +621,7 @@ const AssignedScreen = ({ item, queuedCount, loader, onFinalize }) => {
                 total={item.precintos.length}
                 centro={p.centro || item.destino}
                 code={p.precinto}
+                playa={showPlayaPerPrec ? (p.playa || null) : null}
               />
             ))}
             {(item.precintos || []).length === 0 && (
@@ -398,11 +630,85 @@ const AssignedScreen = ({ item, queuedCount, loader, onFinalize }) => {
           </div>
         </div>
 
+        {/* ─── Fotos (opcional, hasta 3) ─── */}
+        <div style={LS.photoCard}>
+          <div style={LS.photoCardHead}>
+            <span style={LS.photoCardTitle}>FOTOS</span>
+            <span style={LS.photoCardHint}>{photos.length}/3</span>
+          </div>
+          <div style={LS.photoRow}>
+            {photos.map((src, i) => (
+              <div key={i} style={LS.photoThumbWrap}>
+                <img src={src} alt={`foto-${i+1}`} style={LS.photoThumb} />
+                <button
+                  onClick={() => setPhotos(prev => prev.filter((_, j) => j !== i))}
+                  style={LS.photoDeleteBtn}
+                >✕</button>
+              </div>
+            ))}
+            {photos.length < 3 && (
+              <button onClick={() => fileInputRef.current && fileInputRef.current.click()} style={LS.photoCamBtn}>
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
+                  <circle cx="12" cy="13" r="4"/>
+                </svg>
+                <span style={{ fontSize: 10, marginTop: 3 }}>FOTO</span>
+              </button>
+            )}
+          </div>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            style={{ display: "none" }}
+            onChange={handlePhotoCapture}
+          />
+        </div>
+
+        {/* ─── Checklist inspección (solo cargas manuales, no combinadas) ─── */}
+        {item.source === "manual" && !isCombinedTrip && (
+          <div style={LS.checklistCard}>
+            <div style={LS.checklistTitle}>INSPECCIÓN DEL REMOLQUE</div>
+            {CHECKLIST_ITEMS.map(({ key, label }) => {
+              const val = checklist[key];
+              return (
+                <div key={key} style={LS.checklistRow}>
+                  <span style={LS.checklistLabel}>{label}</span>
+                  <div style={LS.checklistBtns}>
+                    <button
+                      onClick={() => toggleCheck(key, true)}
+                      style={{
+                        ...LS.checklistBtn,
+                        background: val === true ? "#22c55e" : "#f4f4f3",
+                        color: val === true ? "#fff" : "#78716c",
+                        fontWeight: val === true ? 700 : 500,
+                      }}
+                    >S</button>
+                    <button
+                      onClick={() => toggleCheck(key, false)}
+                      style={{
+                        ...LS.checklistBtn,
+                        background: val === false ? "#dc2626" : "#f4f4f3",
+                        color: val === false ? "#fff" : "#78716c",
+                        fontWeight: val === false ? 700 : 500,
+                      }}
+                    >N</button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
         <div style={{ height: 100 }} /> {/* spacer para el botón fijo */}
       </div>
 
       {/* ─── Botón finalizar (fijo) ─── */}
-      <button onClick={onFinalize} style={LS.finalizeBtn}>
+      <button
+        onClick={() => onFinalize(checklist, photos)}
+        style={{ ...LS.finalizeBtn }}
+      >
         <span style={{ fontSize: 17, fontWeight: 700 }}>✓</span>
         <span>FINALIZAR CARGA</span>
       </button>
@@ -410,10 +716,13 @@ const AssignedScreen = ({ item, queuedCount, loader, onFinalize }) => {
   );
 };
 
-const PrecintoRow = ({ index, total, centro, code }) => (
+const PrecintoRow = ({ index, total, centro, code, playa }) => (
   <div style={LS.precRow}>
     <div style={LS.precRowHead}>
-      <div style={LS.precRowCentro}>EXP. {(centro || "").toUpperCase()}</div>
+      <div style={LS.precRowCentro}>
+        EXP. {(centro || "").toUpperCase()}
+        {playa && <span style={{ marginLeft: 6, color: "#6d28d9", fontWeight: 700 }}>· P-{playa}</span>}
+      </div>
       <div style={LS.precRowIdx}>{String(index).padStart(2, "0")}/{String(total).padStart(2, "0")}</div>
     </div>
     <div style={LS.precRowCode}>{code}</div>
@@ -522,8 +831,11 @@ const ConfirmDialog = ({ item, onCancel, onConfirm }) => (
 // ───────────────────────────────────────────────────────────────
 // Carga completada → siguiente
 // ───────────────────────────────────────────────────────────────
-const CompleteScreen = ({ info, queuedCount }) => (
+const CompleteScreen = ({ info, queuedCount, onLogout }) => (
   <div style={LS.completeRoot}>
+    <div style={{ position: "fixed", top: 16, right: 16, zIndex: 10 }}>
+      <button onClick={onLogout} style={LS.waitLogout}>Cerrar sesión</button>
+    </div>
     <div style={LS.completeCheckWrap}>
       <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ position: "relative", zIndex: 2 }}>
         <polyline points="20 6 9 17 4 12" />
@@ -643,7 +955,7 @@ const LS = {
   muelleMetaRow: { display: "flex", flexDirection: "column", alignItems: "flex-end", lineHeight: 1.1 },
   muelleMetaLabel: { fontSize: 9, fontWeight: 700, letterSpacing: 1.5, color: "rgba(255,255,255,0.45)" },
   muelleMetaValue: { fontSize: 17, fontWeight: 700, letterSpacing: -0.4, fontFamily: "ui-monospace, monospace" },
-  muelleFoot: { marginTop: 10, paddingTop: 12, borderTop: "1px solid rgba(255,255,255,0.08)", fontSize: 10.5, color: "rgba(255,255,255,0.7)", display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center", fontFamily: "ui-monospace, monospace" },
+  muelleFoot: { marginTop: 10, paddingTop: 12, borderTop: "1px solid rgba(255,255,255,0.08)", fontSize: 10.5, color: "rgba(255,255,255,0.7)", display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center", justifyContent: "center", fontFamily: "ui-monospace, monospace" },
   muelleFootKey: { color: "rgba(255,255,255,0.4)", letterSpacing: 0.5 },
   muelleFootVal: { color: "#fafaf9", fontWeight: 600 },
   muelleFootSep: { color: "rgba(255,255,255,0.25)", margin: "0 2px" },
@@ -654,6 +966,41 @@ const LS = {
   commentIcon: { fontSize: 14, lineHeight: 1 },
   commentLabel: { fontSize: 9.5, fontWeight: 700, letterSpacing: 1.2, color: "#92400e", textTransform: "uppercase" },
   commentText: { fontSize: 14, fontWeight: 500, color: "#1c1917", lineHeight: 1.5 },
+
+  // ── Archivos adjuntos supervisor ─────────────
+  supFilesCard: { background: "#f5f3ff", borderRadius: 12, padding: "12px 14px", marginTop: 10, border: "1px solid #ddd6fe" },
+  supFilesHead: { display: "flex", alignItems: "center", gap: 6, marginBottom: 10 },
+  supFilesLabel: { fontSize: 9.5, fontWeight: 700, letterSpacing: 1.2, color: "#5b21b6", textTransform: "uppercase" },
+  supFilesRow: { display: "flex", gap: 10, flexWrap: "wrap" },
+  supThumb: { width: 80, height: 80, objectFit: "cover", borderRadius: 8, border: "2px solid #ddd6fe", cursor: "zoom-in" },
+  supFileLink: { display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", width: 80, height: 80, background: "#ede9fe", borderRadius: 8, border: "2px solid #ddd6fe", textDecoration: "none", padding: 4 },
+
+  // ── Info: ruta + palés ────────────────────────
+  infoCard: { background: "#fff", borderRadius: 12, padding: "12px 16px", marginTop: 10, border: "1px solid #e7e5e4", display: "flex", flexDirection: "column", gap: 8 },
+  infoRow: { display: "flex", justifyContent: "space-between", alignItems: "center" },
+  infoLabel: { fontSize: 10, fontWeight: 700, letterSpacing: 1.2, color: "#a8a29e", textTransform: "uppercase" },
+  infoValue: { fontSize: 17, fontWeight: 700, color: "#1c1917", fontFamily: "ui-monospace, monospace" },
+
+  // ── Trazabilidad: inicio / fin ────────────────
+  timeCard: { background: "#fff", borderRadius: 12, padding: "14px 16px", marginTop: 10, border: "1px solid #e7e5e4" },
+  timeCardLabel: { fontSize: 9.5, fontWeight: 700, letterSpacing: 1.2, color: "#a8a29e", textTransform: "uppercase", marginBottom: 10 },
+  timeRow: { display: "flex", gap: 8 },
+  timeBtn: { flex: 1, padding: "14px 8px", borderRadius: 10, border: "none", fontSize: 11.5, fontWeight: 700, letterSpacing: 0.8, textTransform: "uppercase", fontFamily: "inherit", transition: "opacity 120ms" },
+
+  // ── Precintos ─────────────────────────────────
+  precSec: { background: "#fff", borderRadius: 14, padding: "14px 16px 12px", marginTop: 10, border: "1px solid #e7e5e4" },
+  precHead: { display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 10 },
+  precTitle: { fontSize: 15, fontWeight: 700, color: "#1c1917" },
+  precCount: { fontSize: 10, fontWeight: 700, letterSpacing: 1.2, color: "#a8a29e", textTransform: "uppercase" },
+  precRefreshBtn: { width: 26, height: 26, borderRadius: "50%", border: "1px solid #e7e5e4", background: "#fff", color: "#78716c", fontSize: 14, fontWeight: 700, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer", fontFamily: "inherit", padding: 0 },
+  precList: { display: "flex", flexDirection: "column", gap: 8 },
+  precRow: { borderTop: "1px solid #f4f4f3", paddingTop: 10 },
+  precRowHead: { display: "flex", justifyContent: "space-between", alignItems: "center" },
+  precRowCentro: { fontSize: 10, fontWeight: 700, letterSpacing: 0.8, color: "#a8a29e", textTransform: "uppercase" },
+  precRowIdx: { fontSize: 10, fontWeight: 600, letterSpacing: 0.5, color: "#a8a29e", fontFamily: "ui-monospace, monospace" },
+  precRowCode: { fontSize: 17, fontWeight: 700, letterSpacing: -0.2, color: "#1c1917", fontFamily: "ui-monospace, monospace", marginTop: 2 },
+  precEmpty: { fontSize: 12, color: "#a8a29e", textAlign: "center", padding: "12px 0" },
+  barcode: { display: "flex", alignItems: "stretch", gap: 0, height: 28, marginTop: 6 },
 
   // ── QR card ───────────────────────────────────
   qrCard: { background: "#fff", borderRadius: 14, padding: "14px 16px 16px", marginTop: 10, boxShadow: "0 1px 2px rgba(0,0,0,0.04)", border: "1px solid #e7e5e4" },
@@ -669,19 +1016,24 @@ const LS = {
   qrFootL: { letterSpacing: 0.2 },
   qrFootR: { letterSpacing: 0.2 },
 
-  // ── Precintos ─────────────────────────────────
-  precSec: { background: "#fff", borderRadius: 14, padding: "14px 16px 12px", marginTop: 10, border: "1px solid #e7e5e4" },
-  precHead: { display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 10 },
-  precTitle: { fontSize: 15, fontWeight: 700, color: "#1c1917" },
-  precCount: { fontSize: 10, fontWeight: 700, letterSpacing: 1.2, color: "#a8a29e", textTransform: "uppercase" },
-  precList: { display: "flex", flexDirection: "column", gap: 8 },
-  precRow: { borderTop: "1px solid #f4f4f3", paddingTop: 10 },
-  precRowHead: { display: "flex", justifyContent: "space-between", alignItems: "center" },
-  precRowCentro: { fontSize: 10, fontWeight: 700, letterSpacing: 0.8, color: "#a8a29e", textTransform: "uppercase" },
-  precRowIdx: { fontSize: 10, fontWeight: 600, letterSpacing: 0.5, color: "#a8a29e", fontFamily: "ui-monospace, monospace" },
-  precRowCode: { fontSize: 17, fontWeight: 700, letterSpacing: -0.2, color: "#1c1917", fontFamily: "ui-monospace, monospace", marginTop: 2 },
-  precEmpty: { fontSize: 12, color: "#a8a29e", textAlign: "center", padding: "12px 0" },
-  barcode: { display: "flex", alignItems: "stretch", gap: 0, height: 28, marginTop: 6 },
+  // ── Fotos ─────────────────────────────────────
+  photoCard: { background: "#fff", borderRadius: 14, padding: "14px 16px", marginTop: 10, border: "1px solid #e7e5e4" },
+  photoCardHead: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 },
+  photoCardTitle: { fontSize: 9.5, fontWeight: 700, letterSpacing: 1.2, color: "#a8a29e", textTransform: "uppercase" },
+  photoCardHint: { fontSize: 10, color: "#a8a29e" },
+  photoRow: { display: "flex", gap: 8, flexWrap: "wrap" },
+  photoThumbWrap: { position: "relative", width: 80, height: 80 },
+  photoThumb: { width: 80, height: 80, objectFit: "cover", borderRadius: 8, border: "1px solid #e7e5e4" },
+  photoDeleteBtn: { position: "absolute", top: -6, right: -6, width: 20, height: 20, borderRadius: "50%", background: "#dc2626", color: "#fff", border: "none", fontSize: 10, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", lineHeight: 1, padding: 0 },
+  photoCamBtn: { width: 80, height: 80, borderRadius: 8, border: "2px dashed #d6d3d1", background: "#fafaf9", color: "#a8a29e", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", cursor: "pointer", fontFamily: "inherit", gap: 2 },
+
+  // ── Checklist ──────────────────────────────────
+  checklistCard: { background: "#fff", borderRadius: 14, padding: "14px 16px", marginTop: 10, border: "1px solid #e7e5e4" },
+  checklistTitle: { fontSize: 9.5, fontWeight: 700, letterSpacing: 1.2, color: "#a8a29e", textTransform: "uppercase", marginBottom: 12 },
+  checklistRow: { display: "flex", justifyContent: "space-between", alignItems: "center", paddingBottom: 8, marginBottom: 8, borderBottom: "1px solid #f4f4f3" },
+  checklistLabel: { fontSize: 12.5, fontWeight: 500, color: "#1c1917", flex: 1, paddingRight: 10, lineHeight: 1.35 },
+  checklistBtns: { display: "flex", gap: 6, flexShrink: 0 },
+  checklistBtn: { width: 36, height: 36, borderRadius: 8, border: "none", fontSize: 13, cursor: "pointer", fontFamily: "inherit", transition: "background 100ms, color 100ms" },
 
   // ── Botón finalizar ────────────────────────────
   finalizeBtn: { position: "sticky", bottom: 0, left: 0, right: 0, width: "100%", padding: "20px 18px", background: "#dc2626", color: "#fff", border: "none", fontSize: 16, fontWeight: 700, letterSpacing: 1.2, textTransform: "uppercase", display: "flex", alignItems: "center", justifyContent: "center", gap: 10, cursor: "pointer", fontFamily: "inherit", boxShadow: "0 -4px 16px rgba(0,0,0,0.08)" },

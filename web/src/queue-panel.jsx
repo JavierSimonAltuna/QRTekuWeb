@@ -4,7 +4,32 @@
 
 const { useState, useEffect, useCallback } = React;
 
+const CHECKLIST_LABELS = [
+  { key: "puertas",          label: "Puertas en buen estado" },
+  { key: "suciedad_suelo",   label: "Suciedad en suelo" },
+  { key: "suciedad_pared",   label: "Suciedad paredes/techo" },
+  { key: "olores",           label: "Olores" },
+  { key: "humedad_hongos",   label: "Humedad / hongos" },
+  { key: "plagas",           label: "Plagas" },
+  { key: "desperfectos",     label: "Desperfectos" },
+  { key: "apto_alimentaria", label: "Apto alimentaria" },
+  { key: "temperatura",      label: "Temperatura correcta" },
+];
+
+const useWindowWidth = () => {
+  const [w, setW] = useState(window.innerWidth);
+  useEffect(() => {
+    const h = () => setW(window.innerWidth);
+    window.addEventListener("resize", h);
+    return () => window.removeEventListener("resize", h);
+  }, []);
+  return w;
+};
+
 const QueuePanel = ({ pushToast }) => {
+  const winW = useWindowWidth();
+  const isTablet = winW < 1000;
+
   const [snap, setSnap] = useState({
     queued: [], queued_refr: [],
     assigned: [], assigned_refr: [],
@@ -19,7 +44,12 @@ const QueuePanel = ({ pushToast }) => {
   const [search, setSearch] = useState("");
   const [showOdbc, setShowOdbc] = useState(false);
   const [odbcLog, setOdbcLog] = useState([]);
+  const [showDebugLog, setShowDebugLog] = useState(false);
+  const [debugLines, setDebugLines] = useState([]);
   const [loaderForm, setLoaderForm] = useState(null); // null | {id,name,pin,queue_type,isNew}
+  const [manualForm, setManualForm] = useState(null); // null | carga manual fuera de plan
+  const [auditLog, setAuditLog] = useState([]);
+  const [auditLoading, setAuditLoading] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -48,8 +78,10 @@ const QueuePanel = ({ pushToast }) => {
 
   const handleReassign = async (id, loaderId) => {
     const r = await window.api.call("queue_reassign", id, loaderId);
-    if (r.ok) { pushToast("Reasignada", "success"); refresh(); setReassignFor(null); }
-    else pushToast(r.error || "Error", "error");
+    if (r.ok) {
+      pushToast(r.reserved ? `Reservada para ${loaderId} (cargador ocupado)` : "Reasignada", r.reserved ? "info" : "success");
+      refresh(); setReassignFor(null);
+    } else pushToast(r.error || "Error", "error");
   };
 
   const handleForceQueued = async (id) => {
@@ -80,12 +112,17 @@ const QueuePanel = ({ pushToast }) => {
   const handleSetComment = async (id, text) => {
     const r = await window.api.call("queue_set_comment", id, text);
     if (r.ok) refresh();
-    else pushToast(r.error || "Error al guardar comentario", "error");
+  };
+
+  const handleSetSupervisorFiles = async (id, files) => {
+    const r = await window.api.call("queue_set_supervisor_files", id, files);
+    if (r.ok) refresh();
+    else pushToast(r.error || "Error al guardar archivo", "error");
   };
 
   const handleSendToPendingMerch = async (id) => {
     const r = await window.api.call("queue_send_to_pending_merch", id);
-    if (r.ok) { pushToast("Movido a Sin mercancía", "info"); refresh(); setActiveTab("sinmerch"); }
+    if (r.ok) { pushToast("Movido a Sin mercancía", "info"); refresh(); }
     else pushToast(r.error || "Error", "error");
   };
 
@@ -93,6 +130,12 @@ const QueuePanel = ({ pushToast }) => {
     const r = await window.api.call("get_odbc_diagnostics");
     if (r.ok) setOdbcLog(r.log || []);
     setShowOdbc(true);
+  };
+
+  const handleOpenDebugLog = async () => {
+    const r = await window.api.call("get_debug_log", 300).catch(() => ({ ok: false, lines: [] }));
+    setDebugLines(r.lines || []);
+    setShowDebugLog(true);
   };
 
   const openNewLoader = (defaultType = "ambiente") =>
@@ -117,6 +160,35 @@ const QueuePanel = ({ pushToast }) => {
     else pushToast(r.error || "Error", "error");
   };
 
+  const openManualCarga = (defaultType = "ambiente") => setManualForm({
+    destino: "", queue_type: defaultType, tractora: "", remolque: "",
+    muelle: "", playa: "", cod_centro: "",
+    ruta: "", pallets: "", urgente: false,
+  });
+
+  const handleSaveManual = async () => {
+    if (!manualForm) return;
+    const f = manualForm;
+    if (!f.destino.trim()) { pushToast("El destino es obligatorio", "error"); return; }
+    const row = {
+      destino: f.destino.trim().toUpperCase(),
+      queue_type: f.queue_type,
+      matriculas: `${f.tractora.trim().toUpperCase()}/${f.remolque.trim().toUpperCase()}`,
+      muelle: f.muelle.trim(),
+      playa: f.playa.trim(),
+      cod_centro: f.cod_centro.trim(),
+      ruta: f.ruta.trim(),
+      pallets: f.pallets.trim(),
+      tipo_viaje: f.queue_type,
+      mercancia_ok: true,
+    };
+    const r = await window.api.call("queue_enqueue_manual", row, f.urgente);
+    if (r.ok) {
+      pushToast(`Carga añadida a la cola · ${r.item.id}`, "success");
+      setManualForm(null); refresh();
+    } else pushToast(r.error || "Error", "error");
+  };
+
   const handleRefreshNumsup = async (item_id, ruta_carga) => {
     const r = await window.api.call("queue_update_ruta", item_id, String(ruta_carga));
     if (r.ok) {
@@ -125,15 +197,24 @@ const QueuePanel = ({ pushToast }) => {
     } else pushToast(r.error || "Error al consultar ruta", "error");
   };
 
+  const handleChangeQueueType = async (id, newType) => {
+    const label = newType === "refrigerado" ? "refrigerado ❄" : "ambiente ☼";
+    if (!confirm(`¿Mover este viaje a la cola de ${label}?`)) return;
+    const r = await window.api.call("queue_change_queue_type", id, newType);
+    if (r.ok) { pushToast(`Viaje movido a cola ${label}`, "success"); refresh(); }
+    else pushToast(r.error || "Error", "error");
+  };
+
   const handleResetDone = async () => {
     if (!confirm("¿Limpiar el histórico de completadas?")) return;
     const r = await window.api.call("queue_reset_done");
     if (r.ok) { pushToast("Histórico limpiado", "success"); refresh(); }
   };
 
-  const handleResetQueued = async () => {
-    if (!confirm("¿Vaciar la cola de pendientes?\nRecarga el Excel para volver a encolarlos.")) return;
-    const r = await window.api.call("queue_reset_queued");
+  const handleResetQueued = async (queueType) => {
+    const label = queueType === "refrigerado" ? "refrigerado" : "ambiente";
+    if (!confirm(`¿Vaciar la cola de pendientes (${label})?\nRecarga el Excel para volver a encolarlos.`)) return;
+    const r = await window.api.call("queue_reset_queued", queueType);
     if (r.ok) { pushToast(`Cola vaciada (${r.removed} eliminadas)`, "success"); refresh(); }
     else pushToast(r.error || "Error", "error");
   };
@@ -152,12 +233,22 @@ const QueuePanel = ({ pushToast }) => {
     );
   };
 
+  const fetchAuditLog = async () => {
+    setAuditLoading(true);
+    try {
+      const r = await window.api.call("get_audit_log");
+      if (r.ok) setAuditLog(r.log || []);
+      else pushToast(r.error || "Error cargando historial", "error");
+    } catch (e) { pushToast("Error cargando historial: " + e.message, "error"); }
+    setAuditLoading(false);
+  };
+
   const loaderById = (id) => snap.loaders.find((l) => l.id === id);
   const pendingMerch      = snap.pending_merch      || [];
   const pendingMerchRefri = snap.pending_merch_refr || [];
-  const ambLoaders   = snap.loaders.filter(l => (l.queue_type || "ambiente") === "ambiente");
-  const refriLoaders = snap.loaders.filter(l => (l.queue_type || "ambiente") === "refrigerado");
-  const isRefriTab = activeTab === "cola_refri" || activeTab === "sinmerch_refri";
+  const ambLoaders   = snap.loaders.filter(l => (l.queue_type || "ambiente") === "ambiente").sort((a,b) => a.id.localeCompare(b.id));
+  const refriLoaders = snap.loaders.filter(l => (l.queue_type || "ambiente") === "refrigerado").sort((a,b) => a.id.localeCompare(b.id));
+  const isRefriTab = activeTab === "cola_refri";
 
   const makePendingGroups = (items) => {
     const map = {};
@@ -182,6 +273,9 @@ const QueuePanel = ({ pushToast }) => {
           <StatBig label="Sin mercancía" value={isRefriTab ? (snap.counts.pending_merch_refr||0) : snap.counts.pending_merch} color="#d97706" />
         )}
         <div style={{ flex: 1 }} />
+        <button onClick={() => openManualCarga(isRefriTab ? "refrigerado" : "ambiente")} style={QS.addLoaderBtn} title="Añadir carga fuera del plan">
+          + Carga manual
+        </button>
         <button onClick={refresh} style={QS.refreshBtn} title="Refrescar">
           <IconRefresh size={14} />
           Refrescar
@@ -189,10 +283,19 @@ const QueuePanel = ({ pushToast }) => {
         <button onClick={handleOpenOdbc} style={QS.odbcBtn} title="Diagnóstico ODBC">
           ODBC
         </button>
-        {(snap.counts.queued + (snap.counts.pending_merch || 0)) > 0 && (
-          <button onClick={handleResetQueued} style={QS.clearBtn} title="Vaciar cola de pendientes">
+        <button onClick={handleOpenDebugLog} style={{ ...QS.odbcBtn, background: "#1c1917", color: "#fafaf9" }} title="Log de ejecución">
+          Logs
+        </button>
+        {(isRefriTab
+          ? (snap.counts.queued_refr || 0) + (snap.counts.pending_merch_refr || 0)
+          : snap.counts.queued + (snap.counts.pending_merch || 0)) > 0 && (
+          <button
+            onClick={() => handleResetQueued(isRefriTab ? "refrigerado" : "ambiente")}
+            style={QS.clearBtn}
+            title={`Vaciar cola de pendientes (${isRefriTab ? "refrigerado" : "ambiente"})`}
+          >
             <IconTrash size={13} />
-            Vaciar cola
+            Vaciar cola {isRefriTab ? "refri" : "ambiente"}
           </button>
         )}
         {snap.counts.done > 0 && (
@@ -210,19 +313,8 @@ const QueuePanel = ({ pushToast }) => {
           style={{ ...QS.tab, ...(activeTab === "cola" ? QS.tabActive : {}) }}
         >
           ☼ Cola ambiente
-          {snap.counts.queued > 0 && (
-            <span style={QS.tabBadge}>{snap.counts.queued}</span>
-          )}
-        </button>
-        <button
-          onClick={() => setActiveTab("sinmerch")}
-          style={{ ...QS.tab, ...(activeTab === "sinmerch" ? QS.tabActive : {}), ...(pendingGroups.length > 0 ? { color: "#d97706" } : {}) }}
-        >
-          ⚠ Sin merch AMB
-          {pendingGroups.length > 0 && (
-            <span style={{ ...QS.tabBadge, background: "#fef3c7", color: "#d97706" }}>
-              {pendingMerch.length}
-            </span>
+          {(snap.counts.queued + (snap.counts.pending_merch || 0)) > 0 && (
+            <span style={QS.tabBadge}>{snap.counts.queued + (snap.counts.pending_merch || 0)}</span>
           )}
         </button>
         <button
@@ -230,18 +322,15 @@ const QueuePanel = ({ pushToast }) => {
           style={{ ...QS.tab, ...(activeTab === "cola_refri" ? { ...QS.tabActive, borderBottomColor: "#0ea5e9", color: "#0c4a6e" } : {}) }}
         >
           ❄ Cola refri
-          {(snap.counts.queued_refr || 0) > 0 && (
-            <span style={{ ...QS.tabBadge, background: "#dbeafe", color: "#0c4a6e" }}>{snap.counts.queued_refr}</span>
+          {((snap.counts.queued_refr || 0) + (snap.counts.pending_merch_refr || 0)) > 0 && (
+            <span style={{ ...QS.tabBadge, background: "#dbeafe", color: "#0c4a6e" }}>{(snap.counts.queued_refr || 0) + (snap.counts.pending_merch_refr || 0)}</span>
           )}
         </button>
         <button
-          onClick={() => setActiveTab("sinmerch_refri")}
-          style={{ ...QS.tab, ...(activeTab === "sinmerch_refri" ? { ...QS.tabActive, borderBottomColor: "#0ea5e9", color: "#0c4a6e" } : {}), ...(pendingGroupsRefri.length > 0 ? { color: "#d97706" } : {}) }}
+          onClick={() => { setActiveTab("actividad"); fetchAuditLog(); }}
+          style={{ ...QS.tab, ...(activeTab === "actividad" ? QS.tabActive : {}) }}
         >
-          ❄ Sin merch REFRI
-          {pendingGroupsRefri.length > 0 && (
-            <span style={{ ...QS.tabBadge, background: "#fef3c7", color: "#d97706" }}>{pendingMerchRefri.length}</span>
-          )}
+          Actividad
         </button>
       </div>
 
@@ -266,20 +355,21 @@ const QueuePanel = ({ pushToast }) => {
 
       {/* ─── Tab: Cola de cargas ─── */}
       {activeTab === "cola" && (
-        <div style={QS.grid}>
+        <div style={{ ...QS.grid, gridTemplateColumns: isTablet ? "1fr" : "1fr 1fr 1fr", overflowY: isTablet ? "auto" : "hidden" }}>
           {/* ── Cola ── */}
           <section style={QS.col}>
             <div style={QS.colHead}>
               <span style={QS.colTitle}>Cola</span>
-              <span style={QS.colCount}>{(snap.queued||[]).length}</span>
+              <span style={QS.colCount}>{(snap.queued||[]).length + pendingMerch.length}</span>
             </div>
             <div style={QS.list}>
-              {(snap.queued||[]).filter(matchesSearch).length === 0 ? (
+              {(snap.queued||[]).filter(matchesSearch).length === 0 && pendingGroups.length === 0 && (
                 <EmptyMini
                   label={search ? "Sin resultados" : "Sin cargas en cola"}
                   hint={search ? `No coincide ningún elemento con "${search}"` : "Se añaden automáticamente cuando se detecta la hora de acule"}
                 />
-              ) : (snap.queued||[]).filter(matchesSearch).map((it, i) => (
+              )}
+              {(snap.queued||[]).filter(matchesSearch).map((it, i) => (
                 <QueueCard
                   key={it.id}
                   item={it}
@@ -293,8 +383,38 @@ const QueuePanel = ({ pushToast }) => {
                   onOpenReassign={() => setReassignFor(reassignFor === it.id ? null : it.id)}
                   onSendToPendingMerch={() => handleSendToPendingMerch(it.id)}
                   onSetComment={(text) => handleSetComment(it.id, text)}
+                  onSetSupervisorFiles={(files) => handleSetSupervisorFiles(it.id, files)}
+                  onChangeQueueType={(t) => handleChangeQueueType(it.id, t)}
                 />
               ))}
+              {pendingGroups.map((group) => {
+                const combinedCount = group[0].combined_count ?? group.reduce((s, it) => s + (it.numsup_count || 0), 0);
+                const isCombo = group.length > 1 || group[0].is_combined;
+                return (
+                  <div key={group[0].viaje_n || group[0].id} style={{ ...QS.card, borderLeft: "3px solid #dc2626", background: "#fff5f5", padding: "6px 9px" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <span style={{ fontSize: 9, fontWeight: 700, background: "#fecaca", color: "#dc2626", padding: "2px 6px", borderRadius: 999, flexShrink: 0 }}>SIN MERCH</span>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontSize: 12, fontWeight: 700, color: "#1c1917", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {group.map((it) => it.destino).join(" + ")}
+                        </div>
+                        <div style={{ fontSize: 10, color: "#78716c" }}>
+                          Nº {group[0].viaje_n} · {combinedCount}/{group[0].merch_threshold ?? 25} pales
+                          {isCombo && <span style={{ marginLeft: 4, fontWeight: 700, color: "#7c3aed" }}>· COMB</span>}
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => { if (confirm("¿Priorizar aunque falte mercancía?")) handleForceQueued(group[0].id); }}
+                        style={{ fontSize: 11, padding: "3px 8px", background: "#dc2626", color: "#fff", border: "none", borderRadius: 4, cursor: "pointer", fontFamily: "inherit", fontWeight: 600, flexShrink: 0 }}
+                      >↑ Priorizar</button>
+                      <button
+                        onClick={() => handleRemove(group[0].id)}
+                        style={{ fontSize: 11, padding: "3px 7px", background: "#fff", border: "1px solid #fecaca", borderRadius: 4, color: "#dc2626", cursor: "pointer", fontFamily: "inherit", flexShrink: 0 }}
+                      >✕</button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </section>
 
@@ -305,12 +425,12 @@ const QueuePanel = ({ pushToast }) => {
               <span style={QS.colCount}>{(snap.assigned||[]).length}</span>
             </div>
             <div style={QS.list}>
-              {(snap.assigned||[]).filter(matchesSearch).length === 0 ? (
+              {(snap.assigned||[]).length === 0 ? (
                 <EmptyMini
-                  label={search ? "Sin resultados" : "Ninguna carga en curso"}
-                  hint={search ? `No coincide ningún elemento con "${search}"` : "Cuando un cargador pida una carga aparecerá aquí"}
+                  label="Ninguna carga en curso"
+                  hint="Cuando un cargador pida una carga aparecerá aquí"
                 />
-              ) : (snap.assigned||[]).filter(matchesSearch).map((it) => (
+              ) : (snap.assigned||[]).map((it) => (
                 <AssignedCard
                   key={it.id}
                   item={it}
@@ -325,6 +445,7 @@ const QueuePanel = ({ pushToast }) => {
                   onRemoveHelper={() => handleRemoveHelper(it.id)}
                   showHelperMenu={helperMenuFor === it.id}
                   onOpenHelperMenu={() => setHelperMenuFor(helperMenuFor === it.id ? null : it.id)}
+                  onChangeQueueType={(t) => handleChangeQueueType(it.id, t)}
                 />
               ))}
             </div>
@@ -359,7 +480,7 @@ const QueuePanel = ({ pushToast }) => {
                   <span style={QS.colCount}>{snap.done.length}</span>
                 </div>
                 <div style={QS.list}>
-                  {[...snap.done].reverse().slice(0, 10).map((it) => (
+                  {[...snap.done].slice(0, 10).map((it) => (
                     <DoneCard key={it.id} item={it} loader={loaderById(it.assigned_to)} />
                   ))}
                 </div>
@@ -369,101 +490,23 @@ const QueuePanel = ({ pushToast }) => {
         </div>
       )}
 
-      {/* ─── Tab: Sin mercancía suficiente ─── */}
-      {activeTab === "sinmerch" && (
-        <div style={QS.sinMerchRoot}>
-          {pendingGroups.length === 0 ? (
-            <EmptyMini
-              label="Sin camiones en espera de mercancía"
-              hint="Todos los camiones aculados tienen suficiente mercancía supervisada (>25 pales)"
-            />
-          ) : pendingGroups.map((group) => {
-            const isCombo = group.length > 1 || group[0].is_combined;
-            const combinedCount = group[0].combined_count ?? group.reduce((s, it) => s + (it.numsup_count || 0), 0);
-            const nearDep = group.some((it) => {
-              const hs = it.hora_salida || "";
-              if (!hs.includes(":")) return false;
-              const [h, m] = hs.split(":").map(Number);
-              const now = new Date();
-              const dep = new Date(now);
-              dep.setHours(h, m, 0, 0);
-              // Si la hora ya pasó más de 5 min → es del día siguiente
-              if ((dep - now) < -5 * 60000) dep.setDate(dep.getDate() + 1);
-              const diffMin = (dep - now) / 60000;
-              return diffMin >= 0 && diffMin <= 45;
-            });
-            return (
-              <div key={group[0].viaje_n || group[0].id} style={{
-                ...QS.pendGroup,
-                borderLeft: nearDep ? "3px solid #d97706" : "3px solid #e7e5e4",
-              }}>
-                {/* Cabecera del grupo */}
-                <div style={QS.pendGroupHead}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    {isCombo && (
-                      <span style={QS.comboBadge}>COMBINADO</span>
-                    )}
-                    <span style={{ fontSize: 11, fontFamily: "ui-monospace, monospace", color: "#57534e" }}>
-                      Nº {group[0].viaje_n}
-                    </span>
-                    {group[0].tipo_carga && (
-                      <span style={{
-                        fontSize: 10, fontWeight: 700, padding: "2px 6px", borderRadius: 999,
-                        background: group[0].tipo_carga === "REFRIGERADO" ? "#dbeafe" : "#ffedd5",
-                        color: group[0].tipo_carga === "REFRIGERADO" ? "#0c4a6e" : "#9a3412",
-                      }}>
-                        {group[0].tipo_carga === "REFRIGERADO" ? "❄" : "☼"} {group[0].tipo_carga}
-                      </span>
-                    )}
-                    {nearDep && (
-                      <span style={QS.urgentBadge}>⚡ &lt;45 min</span>
-                    )}
-                  </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <span style={QS.pendCount}>
-                      {combinedCount} / {group[0].merch_threshold ?? 25} pales
-                    </span>
-                    <button
-                      onClick={() => { if (confirm("¿Priorizar este viaje a la cola aunque falte mercancía?")) handleForceQueued(group[0].id); }}
-                      style={QS.prioritizeBtn}
-                      title="Forzar entrada a cola como urgente"
-                    >
-                      ↑ Priorizar
-                    </button>
-                  </div>
-                </div>
-
-                {/* Tarjetas de cada centro */}
-                {group.map((it) => (
-                  <PendingMerchCard
-                    key={it.id}
-                    item={it}
-                    onRemove={() => handleRemove(it.id)}
-                    onRefreshNumsup={(ruta) => handleRefreshNumsup(it.id, ruta)}
-                  />
-                ))}
-              </div>
-            );
-          })}
-        </div>
-      )}
-
       {/* ─── Tab: Cola refrigerado ─── */}
       {activeTab === "cola_refri" && (
-        <div style={QS.grid}>
+        <div style={{ ...QS.grid, gridTemplateColumns: isTablet ? "1fr" : "1fr 1fr 1fr", overflowY: isTablet ? "auto" : "hidden" }}>
           {/* ── Cola refri ── */}
           <section style={QS.col}>
             <div style={QS.colHead}>
               <span style={QS.colTitle}>❄ Cola</span>
-              <span style={QS.colCount}>{(snap.queued_refr||[]).length}</span>
+              <span style={QS.colCount}>{(snap.queued_refr||[]).length + pendingMerchRefri.length}</span>
             </div>
             <div style={QS.list}>
-              {(snap.queued_refr||[]).filter(matchesSearch).length === 0 ? (
+              {(snap.queued_refr||[]).filter(matchesSearch).length === 0 && pendingGroupsRefri.length === 0 && (
                 <EmptyMini
                   label={search ? "Sin resultados" : "Sin cargas refrigeradas en cola"}
                   hint={search ? `No coincide con "${search}"` : "Se añaden al acularse un camión refrigerado sin marca A"}
                 />
-              ) : (snap.queued_refr||[]).filter(matchesSearch).map((it, i) => (
+              )}
+              {(snap.queued_refr||[]).filter(matchesSearch).map((it, i) => (
                 <QueueCard
                   key={it.id}
                   item={it}
@@ -477,8 +520,38 @@ const QueuePanel = ({ pushToast }) => {
                   onOpenReassign={() => setReassignFor(reassignFor === it.id ? null : it.id)}
                   onSendToPendingMerch={() => handleSendToPendingMerch(it.id)}
                   onSetComment={(text) => handleSetComment(it.id, text)}
+                  onSetSupervisorFiles={(files) => handleSetSupervisorFiles(it.id, files)}
+                  onChangeQueueType={(t) => handleChangeQueueType(it.id, t)}
                 />
               ))}
+              {pendingGroupsRefri.map((group) => {
+                const combinedCount = group[0].combined_count ?? group.reduce((s, it) => s + (it.numsup_count || 0), 0);
+                const isCombo = group.length > 1 || group[0].is_combined;
+                return (
+                  <div key={group[0].viaje_n || group[0].id} style={{ ...QS.card, borderLeft: "3px solid #dc2626", background: "#fff5f5", padding: "6px 9px" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <span style={{ fontSize: 9, fontWeight: 700, background: "#fecaca", color: "#dc2626", padding: "2px 6px", borderRadius: 999, flexShrink: 0 }}>SIN MERCH</span>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontSize: 12, fontWeight: 700, color: "#1c1917", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {group.map((it) => it.destino).join(" + ")}
+                        </div>
+                        <div style={{ fontSize: 10, color: "#78716c" }}>
+                          Nº {group[0].viaje_n} · {combinedCount}/{group[0].merch_threshold ?? 25} pales
+                          {isCombo && <span style={{ marginLeft: 4, fontWeight: 700, color: "#7c3aed" }}>· COMB</span>}
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => { if (confirm("¿Priorizar aunque falte mercancía?")) handleForceQueued(group[0].id); }}
+                        style={{ fontSize: 11, padding: "3px 8px", background: "#dc2626", color: "#fff", border: "none", borderRadius: 4, cursor: "pointer", fontFamily: "inherit", fontWeight: 600, flexShrink: 0 }}
+                      >↑ Priorizar</button>
+                      <button
+                        onClick={() => handleRemove(group[0].id)}
+                        style={{ fontSize: 11, padding: "3px 7px", background: "#fff", border: "1px solid #fecaca", borderRadius: 4, color: "#dc2626", cursor: "pointer", fontFamily: "inherit", flexShrink: 0 }}
+                      >✕</button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </section>
 
@@ -489,12 +562,12 @@ const QueuePanel = ({ pushToast }) => {
               <span style={QS.colCount}>{(snap.assigned_refr||[]).length}</span>
             </div>
             <div style={QS.list}>
-              {(snap.assigned_refr||[]).filter(matchesSearch).length === 0 ? (
+              {(snap.assigned_refr||[]).length === 0 ? (
                 <EmptyMini
-                  label={search ? "Sin resultados" : "Ninguna carga refrigerada en curso"}
-                  hint={search ? `No coincide con "${search}"` : "Cuando un cargador refri pida una carga aparecerá aquí"}
+                  label="Ninguna carga refrigerada en curso"
+                  hint="Cuando un cargador refri pida una carga aparecerá aquí"
                 />
-              ) : (snap.assigned_refr||[]).filter(matchesSearch).map((it) => (
+              ) : (snap.assigned_refr||[]).map((it) => (
                 <AssignedCard
                   key={it.id}
                   item={it}
@@ -509,6 +582,7 @@ const QueuePanel = ({ pushToast }) => {
                   onRemoveHelper={() => handleRemoveHelper(it.id)}
                   showHelperMenu={helperMenuFor === it.id}
                   onOpenHelperMenu={() => setHelperMenuFor(helperMenuFor === it.id ? null : it.id)}
+                  onChangeQueueType={(t) => handleChangeQueueType(it.id, t)}
                 />
               ))}
             </div>
@@ -540,7 +614,7 @@ const QueuePanel = ({ pushToast }) => {
                   <span style={QS.colTitle}>Últimas completadas</span>
                 </div>
                 <div style={QS.list}>
-                  {[...snap.done].reverse().filter(it => it.queue_type === "refrigerado").slice(0, 10).map(it => (
+                  {[...snap.done].filter(it => it.queue_type === "refrigerado").slice(0, 10).map(it => (
                     <DoneCard key={it.id} item={it} loader={loaderById(it.assigned_to)} />
                   ))}
                 </div>
@@ -550,52 +624,33 @@ const QueuePanel = ({ pushToast }) => {
         </div>
       )}
 
-      {/* ─── Tab: Sin mercancía refrigerado ─── */}
-      {activeTab === "sinmerch_refri" && (
-        <div style={QS.sinMerchRoot}>
-          {pendingGroupsRefri.length === 0 ? (
-            <EmptyMini
-              label="Sin camiones refrigerados en espera de mercancía"
-              hint="Todos los camiones refrigerados aculados tienen suficiente mercancía supervisada"
-            />
-          ) : pendingGroupsRefri.map((group) => {
-            const isCombo = group.length > 1 || group[0].is_combined;
-            const combinedCount = group[0].combined_count ?? group.reduce((s, it) => s + (it.numsup_count || 0), 0);
-            const nearDep = group.some((it) => {
-              const hs = it.hora_salida || "";
-              if (!hs.includes(":")) return false;
-              const [h, m] = hs.split(":").map(Number);
-              const now = new Date(); const dep = new Date(now);
-              dep.setHours(h, m, 0, 0);
-              if ((dep - now) < -5 * 60000) dep.setDate(dep.getDate() + 1);
-              return (dep - now) / 60000 >= 0 && (dep - now) / 60000 <= 45;
-            });
-            return (
-              <div key={group[0].viaje_n || group[0].id} style={{ ...QS.pendGroup, borderLeft: nearDep ? "3px solid #d97706" : "3px solid #dbeafe" }}>
-                <div style={QS.pendGroupHead}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    {isCombo && <span style={QS.comboBadge}>COMBINADO</span>}
-                    <span style={{ fontSize: 11, fontFamily: "ui-monospace, monospace", color: "#57534e" }}>Nº {group[0].viaje_n}</span>
-                    <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 6px", borderRadius: 999, background: "#dbeafe", color: "#0c4a6e" }}>❄ REFRIGERADO</span>
-                    {nearDep && <span style={QS.urgentBadge}>⚡ &lt;45 min</span>}
-                  </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <span style={QS.pendCount}>{combinedCount} / {group[0].merch_threshold ?? 25} pales</span>
-                    <button onClick={() => { if (confirm("¿Priorizar este viaje a la cola aunque falte mercancía?")) handleForceQueued(group[0].id); }} style={QS.prioritizeBtn}>↑ Priorizar</button>
-                  </div>
-                </div>
-                {group.map((it) => (
-                  <PendingMerchCard key={it.id} item={it} onRemove={() => handleRemove(it.id)} onRefreshNumsup={(ruta) => handleRefreshNumsup(it.id, ruta)} />
-                ))}
-              </div>
-            );
-          })}
+      {/* ─── Tab: Actividad ─── */}
+      {activeTab === "actividad" && (
+        <div style={{ flex: 1, overflowY: "auto", padding: 20, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 4 }}>
+            <span style={{ fontSize: 13, fontWeight: 700, color: "#1c1917" }}>Historial de actividad</span>
+            <button onClick={fetchAuditLog} disabled={auditLoading} style={{ ...QS.refreshBtn, marginRight: 0, fontSize: 11, padding: "4px 10px" }}>
+              {auditLoading ? "…" : "↻ Actualizar"}
+            </button>
+          </div>
+          {auditLog.length === 0 ? (
+            <div style={{ padding: "40px 0", textAlign: "center", color: "#a8a29e", fontSize: 13 }}>
+              Sin actividad registrada todavía
+            </div>
+          ) : auditLog.map((e, i) => (
+            <AuditEntry key={i} e={e} doneItem={snap.done.find(it => it.id === e.item_id)} />
+          ))}
         </div>
       )}
 
       {/* ─── Modal diagnóstico ODBC ─── */}
       {showOdbc && (
         <OdbcModal log={odbcLog} onClose={() => setShowOdbc(false)} />
+      )}
+
+      {/* ─── Modal log de ejecución ─── */}
+      {showDebugLog && (
+        <DebugLogModal lines={debugLines} onClose={() => setShowDebugLog(false)} onRefresh={handleOpenDebugLog} />
       )}
 
       {/* ─── Modal gestión de cargadores ─── */}
@@ -605,6 +660,16 @@ const QueuePanel = ({ pushToast }) => {
           onChange={(f) => setLoaderForm(f)}
           onSave={handleSaveLoader}
           onClose={() => setLoaderForm(null)}
+        />
+      )}
+
+      {/* ─── Modal carga manual fuera de plan ─── */}
+      {manualForm && (
+        <ManualCargaModal
+          form={manualForm}
+          onChange={(f) => setManualForm(f)}
+          onSave={handleSaveManual}
+          onClose={() => setManualForm(null)}
         />
       )}
     </div>
@@ -677,6 +742,46 @@ const OdbcModal = ({ log, onClose }) => (
     </div>
   </div>
 );
+
+// ───────────────────────────────────────────────────────────────
+// Modal log de ejecución
+// ───────────────────────────────────────────────────────────────
+const DebugLogModal = ({ lines, onClose, onRefresh }) => {
+  const levelColor = (line) => {
+    if (line.includes(" [ERROR] "))   return { color: "#fca5a5", background: "rgba(185,28,28,0.18)" };
+    if (line.includes(" [WARNING] ")) return { color: "#fcd34d", background: "rgba(180,83,9,0.15)" };
+    if (line.includes(" [DEBUG] "))   return { color: "#6b7280", background: "transparent" };
+    return { color: "#d6d3d1", background: "transparent" };
+  };
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.55)", zIndex: 9100, display: "flex", alignItems: "center", justifyContent: "center" }}
+      onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div style={{ background: "#0c0a09", borderRadius: 12, width: 900, maxHeight: "88vh", display: "flex", flexDirection: "column", boxShadow: "0 20px 60px rgba(0,0,0,0.5)", overflow: "hidden" }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 18px", borderBottom: "1px solid #292524" }}>
+          <span style={{ fontSize: 13, fontWeight: 700, color: "#fafaf9", fontFamily: "ui-monospace, monospace" }}>pulso_debug.log</span>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button onClick={onRefresh} style={{ background: "#292524", border: "none", borderRadius: 6, color: "#d6d3d1", fontSize: 11, padding: "5px 12px", cursor: "pointer", fontFamily: "inherit" }}>↻ Actualizar</button>
+            <button onClick={onClose} style={{ background: "transparent", border: "none", fontSize: 18, color: "#78716c", cursor: "pointer", lineHeight: 1 }}>✕</button>
+          </div>
+        </div>
+        <div style={{ overflowY: "auto", flex: 1, padding: "8px 0" }}>
+          {lines.length === 0 ? (
+            <div style={{ padding: "40px", textAlign: "center", color: "#57534e", fontSize: 12, fontFamily: "ui-monospace, monospace" }}>
+              Log vacío — arranca la app y realiza operaciones para generar entradas.
+            </div>
+          ) : [...lines].reverse().map((line, i) => {
+            const s = levelColor(line);
+            return (
+              <div key={i} style={{ padding: "3px 16px", fontFamily: "ui-monospace, monospace", fontSize: 12.5, lineHeight: 1.7, whiteSpace: "pre-wrap", wordBreak: "break-all", background: s.background, color: s.color }}>
+                {line}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+};
 
 // ───────────────────────────────────────────────────────────────
 // Modal gestión de cargadores
@@ -761,6 +866,106 @@ const LoaderFormModal = ({ form, onChange, onSave, onClose }) => {
 };
 
 // ───────────────────────────────────────────────────────────────
+// Modal carga manual fuera de plan
+// ───────────────────────────────────────────────────────────────
+const MANUAL_FIELD_STYLE = { display: "block", width: "100%", marginTop: 5, padding: "8px 10px", border: "1px solid #e7e5e4", borderRadius: 6, fontSize: 13, fontFamily: "inherit", color: "#1c1917", background: "#fff", boxSizing: "border-box" };
+const MANUAL_LABEL_STYLE = { fontSize: 11, fontWeight: 700, letterSpacing: 0.8, color: "#a8a29e", textTransform: "uppercase" };
+
+const ManualField = ({ label, value, onChange, placeholder, mono }) => (
+  <div>
+    <label style={MANUAL_LABEL_STYLE}>{label}</label>
+    <input
+      type="text"
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      placeholder={placeholder}
+      className="manual-carga-input"
+      style={{ ...MANUAL_FIELD_STYLE, ...(mono ? { fontFamily: "ui-monospace, monospace" } : {}) }}
+    />
+  </div>
+);
+
+const MANUAL_PLACEHOLDER_CSS = `
+  .manual-carga-input::placeholder { color: #c7bfb8; font-style: italic; }
+`;
+
+const ManualCargaModal = ({ form, onChange, onSave, onClose }) => {
+  const set = (k, v) => onChange({ ...form, [k]: v });
+  const isRefri = form.queue_type === "refrigerado";
+  const labelStyle = MANUAL_LABEL_STYLE;
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.45)", zIndex: 9000, display: "flex", alignItems: "center", justifyContent: "center" }}
+      onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <style>{MANUAL_PLACEHOLDER_CSS}</style>
+      <div style={{ background: "#fff", borderRadius: 12, width: 460, maxHeight: "90vh", display: "flex", flexDirection: "column", boxShadow: "0 20px 60px rgba(0,0,0,0.25)", overflow: "hidden" }}>
+        {/* Header */}
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "14px 20px", borderBottom: "1px solid #e7e5e4" }}>
+          <span style={{ fontSize: 14, fontWeight: 700, color: "#1c1917" }}>Carga fuera del plan</span>
+          <button onClick={onClose} style={{ background: "transparent", border: "none", fontSize: 18, color: "#a8a29e", cursor: "pointer" }}>✕</button>
+        </div>
+        {/* Formulario */}
+        <div style={{ padding: "20px", display: "flex", flexDirection: "column", gap: 14, overflowY: "auto" }}>
+          {/* Tipo ☼/❄ */}
+          <div>
+            <div style={{ ...labelStyle, marginBottom: 8 }}>Tipo de cola</div>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button
+                onClick={() => set("queue_type", "ambiente")}
+                style={{ flex: 1, padding: "10px 0", borderRadius: 8, border: `2px solid ${!isRefri ? "#f97316" : "#e7e5e4"}`, background: !isRefri ? "#fff7ed" : "#fafaf9", color: !isRefri ? "#9a3412" : "#78716c", fontWeight: 700, fontSize: 13, cursor: "pointer", fontFamily: "inherit" }}
+              >☼ AMBIENTE</button>
+              <button
+                onClick={() => set("queue_type", "refrigerado")}
+                style={{ flex: 1, padding: "10px 0", borderRadius: 8, border: `2px solid ${isRefri ? "#0ea5e9" : "#e7e5e4"}`, background: isRefri ? "#dbeafe" : "#fafaf9", color: isRefri ? "#0c4a6e" : "#78716c", fontWeight: 700, fontSize: 13, cursor: "pointer", fontFamily: "inherit" }}
+              >❄ REFRIGERADO</button>
+            </div>
+          </div>
+
+          <ManualField label="Destino *" value={form.destino} onChange={(v) => set("destino", v)} placeholder="COMPOSTELA" />
+
+          {form.destino.trim().toUpperCase().includes("LANZADERA") && (
+            <div style={{ background: "#fef9c3", border: "1px solid #fde047", borderRadius: 8, padding: "10px 14px", fontSize: 12, color: "#854d0e", display: "flex", gap: 8, alignItems: "flex-start" }}>
+              <span style={{ fontSize: 16 }}>⚠️</span>
+              <span><b>Carga de lanzadera:</b> Acuda al supervisor de carga para obtener el papel de lanzaderas.</span>
+            </div>
+          )}
+
+          <div style={{ display: "flex", gap: 10 }}>
+            <div style={{ flex: 1 }}><ManualField label="Tractora" value={form.tractora} onChange={(v) => set("tractora", v)} placeholder="0805-MSG" mono /></div>
+            <div style={{ flex: 1 }}><ManualField label="Remolque" value={form.remolque} onChange={(v) => set("remolque", v)} placeholder="R-0034-BCT" mono /></div>
+          </div>
+
+          <div style={{ display: "flex", gap: 10 }}>
+            <div style={{ flex: 1 }}><ManualField label="Muelle" value={form.muelle} onChange={(v) => set("muelle", v)} placeholder="03" /></div>
+            <div style={{ flex: 1 }}><ManualField label="Playa" value={form.playa} onChange={(v) => set("playa", v)} placeholder="5" /></div>
+          </div>
+
+          <div style={{ display: "flex", gap: 10 }}>
+            <div style={{ flex: 1 }}><ManualField label="Ruta" value={form.ruta} onChange={(v) => set("ruta", v)} placeholder="NORTE-01" /></div>
+            <div style={{ flex: 1 }}><ManualField label="Pallets" value={form.pallets} onChange={(v) => set("pallets", v)} placeholder="24" /></div>
+          </div>
+
+          <ManualField label="Cliente" value={form.cod_centro} onChange={(v) => set("cod_centro", v)} placeholder="0770" />
+
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: "#1c1917", cursor: "pointer" }}>
+            <input type="checkbox" checked={form.urgente} onChange={(e) => set("urgente", e.target.checked)} />
+            Marcar como urgente
+          </label>
+
+          {/* Guardar */}
+          <button
+            onClick={onSave}
+            disabled={!form.destino.trim()}
+            style={{ padding: "10px 0", borderRadius: 8, background: !form.destino.trim() ? "#e7e5e4" : (isRefri ? "#0ea5e9" : "#f97316"), color: !form.destino.trim() ? "#a8a29e" : "#fff", border: "none", fontSize: 13, fontWeight: 700, cursor: !form.destino.trim() ? "not-allowed" : "pointer", fontFamily: "inherit" }}
+          >
+            Añadir a la cola
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// ───────────────────────────────────────────────────────────────
 // Tarjetas
 // ───────────────────────────────────────────────────────────────
 
@@ -776,10 +981,24 @@ const ComboBadge = () => (
   </span>
 );
 
-const QueueCard = ({ item, position, loaders, onToggleUrgent, onToggleBlock, onRemove, onReassign, showReassignMenu, onOpenReassign, onSendToPendingMerch, onSetComment }) => {
+const QueueCard = ({ item, position, loaders, onToggleUrgent, onToggleBlock, onRemove, onReassign, showReassignMenu, onOpenReassign, onSendToPendingMerch, onSetComment, onSetSupervisorFiles, onChangeQueueType }) => {
   const [showCommentInput, setShowCommentInput] = React.useState(false);
   const [commentDraft, setCommentDraft] = React.useState(item.comment || "");
+  const [loaderSearch, setLoaderSearch] = React.useState("");
   const saveComment = () => { onSetComment(commentDraft.trim()); setShowCommentInput(false); };
+  const attachRef = React.useRef(null);
+  const handleAttach = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const b64 = ev.target.result.split(",")[1];
+      const existing = item.supervisor_files || [];
+      onSetSupervisorFiles([...existing, { name: file.name, type: file.type, data: b64 }].slice(-5));
+    };
+    reader.readAsDataURL(file);
+    e.target.value = "";
+  };
   return (
   <div style={{
     ...QS.card,
@@ -791,6 +1010,11 @@ const QueueCard = ({ item, position, loaders, onToggleUrgent, onToggleBlock, onR
         <span style={QS.cardPos}>{String(position).padStart(2, "0")}</span>
         <span style={QS.cardTicket}>{item.id}</span>
         {item.is_combined && <ComboBadge />}
+        {item.reserved_for && (
+          <span style={{ fontSize: 9, fontWeight: 700, background: "#ede9fe", color: "#6d28d9", padding: "2px 6px", borderRadius: 999, letterSpacing: 0.5, whiteSpace: "nowrap" }}>
+            ⏳ RESERVADA · {item.reserved_for}
+          </span>
+        )}
         {item.blocked && (
           <span style={{ fontSize: 9, fontWeight: 700, background: "#fef3c7", color: "#d97706", padding: "2px 6px", borderRadius: 999, letterSpacing: 0.5 }}>
             🔒 BLOQUEADA
@@ -804,7 +1028,7 @@ const QueueCard = ({ item, position, loaders, onToggleUrgent, onToggleBlock, onR
         </button>
         <button onClick={onToggleBlock} title={item.blocked ? "Desbloquear carga" : "Bloquear carga (no asignar automáticamente)"}
           style={{ ...QS.iconBtn, color: item.blocked ? "#d97706" : "#a8a29e", fontSize: 12 }}>
-          {item.blocked ? "🔓" : "🔒"}
+          {item.blocked ? "🔒" : "🔓"}
         </button>
         <button onClick={onOpenReassign} title="Asignar manualmente"
           style={{ ...QS.iconBtn, color: showReassignMenu ? "#1c1917" : "#a8a29e" }}>
@@ -814,10 +1038,34 @@ const QueueCard = ({ item, position, loaders, onToggleUrgent, onToggleBlock, onR
           style={{ ...QS.iconBtn, color: "#d97706", fontSize: 11, fontWeight: 700 }}>
           →⚠
         </button>
+        {item.source === "manual" && (
+          <>
+            <button
+              onClick={() => attachRef.current && attachRef.current.click()}
+              title="Adjuntar foto/archivo para el cargador"
+              style={{ ...QS.iconBtn, color: (item.supervisor_files || []).length > 0 ? "#7c3aed" : "#a8a29e" }}
+            >
+              📎
+              {(item.supervisor_files || []).length > 0 && (
+                <span style={{ fontSize: 8, fontWeight: 700, marginLeft: 1 }}>{(item.supervisor_files || []).length}</span>
+              )}
+            </button>
+            <input ref={attachRef} type="file" accept="image/*,.pdf" style={{ display: "none" }} onChange={handleAttach} />
+          </>
+        )}
         <button onClick={() => setShowCommentInput((v) => !v)} title="Añadir nota para el cargador"
           style={{ ...QS.iconBtn, color: item.comment ? "#0ea5e9" : "#a8a29e" }}>
           💬
         </button>
+        {onChangeQueueType && (
+          <button
+            onClick={() => onChangeQueueType(item.queue_type === "refrigerado" ? "ambiente" : "refrigerado")}
+            title={item.queue_type === "refrigerado" ? "Mover a cola ambiente ☼" : "Mover a cola refrigerado ❄"}
+            style={{ ...QS.iconBtn, fontSize: 12, color: item.queue_type === "refrigerado" ? "#9a3412" : "#0c4a6e" }}
+          >
+            {item.queue_type === "refrigerado" ? "☼" : "❄"}
+          </button>
+        )}
         <button onClick={onRemove} title="Quitar de cola"
           style={{ ...QS.iconBtn, color: "#a8a29e" }}>
           <IconX size={13} />
@@ -846,11 +1094,12 @@ const QueueCard = ({ item, position, loaders, onToggleUrgent, onToggleBlock, onR
         <Meta label="Muelle" value={(item.muelle || "—").padStart(2, "0")} />
         <Meta label="Playa" value={item.playa || "—"} />
         <Meta label="Salida" value={item.hora_salida || "—"} />
+        <Meta label="Camión" value={(item.cam || "—").toString()} />
         {item.cod_centro && <Meta label="Cliente" value={item.cod_centro} />}
         {(item.combined_count != null || item.numsup_count != null) && (
           <Meta
             label="Pales"
-            value={`${item.combined_count ?? item.numsup_count} / 25`}
+            value={`${item.combined_count ?? item.numsup_count} / ${item.merch_threshold ?? 25}`}
           />
         )}
       </div>
@@ -885,25 +1134,63 @@ const QueueCard = ({ item, position, loaders, onToggleUrgent, onToggleBlock, onR
       </div>
     )}
 
+    {item.source === "manual" && (item.supervisor_files || []).length > 0 && (
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+        {(item.supervisor_files || []).map((f, i) => (
+          <div key={i} style={{ position: "relative" }}>
+            {f.type && f.type.startsWith("image/") ? (
+              <img
+                src={`data:${f.type};base64,${f.data}`}
+                alt={f.name}
+                style={{ width: 52, height: 52, objectFit: "cover", borderRadius: 6, border: "1px solid #e7e5e4", display: "block" }}
+              />
+            ) : (
+              <div style={{ width: 52, height: 52, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", background: "#f4f4f3", borderRadius: 6, border: "1px solid #e7e5e4" }}>
+                <span style={{ fontSize: 20 }}>📄</span>
+                <span style={{ fontSize: 8, color: "#78716c", marginTop: 2 }}>{(f.name.split(".").pop() || "").toUpperCase()}</span>
+              </div>
+            )}
+            <button
+              onClick={() => onSetSupervisorFiles((item.supervisor_files || []).filter((_, j) => j !== i))}
+              style={{ position: "absolute", top: -5, right: -5, width: 16, height: 16, borderRadius: 99, background: "#dc2626", color: "#fff", border: "none", cursor: "pointer", fontSize: 9, display: "flex", alignItems: "center", justifyContent: "center", lineHeight: 1 }}
+              title="Eliminar archivo"
+            >✕</button>
+          </div>
+        ))}
+      </div>
+    )}
+
     {showReassignMenu && (
       <div style={QS.reassignMenu}>
         <div style={QS.reassignHint}>Asignar a:</div>
-        {loaders.filter((l) => l.active).map((l) => (
-          <button key={l.id} onClick={() => onReassign(l.id)} style={QS.reassignOpt}>
-            <span style={QS.reassignDot} />
-            <span style={{ fontWeight: 600 }}>{l.id}</span>
-            <span style={{ color: "#a8a29e", marginLeft: 4 }}>· {l.name}</span>
-            <span style={{ flex: 1 }} />
-            <span style={QS.reassignMuelle}>M{(l.muelle_actual || "—").padStart(2, "0")}</span>
-          </button>
-        ))}
+        <input
+          autoFocus
+          value={loaderSearch}
+          onChange={(e) => setLoaderSearch(e.target.value)}
+          placeholder="Buscar cargador…"
+          style={{ width: "100%", padding: "5px 8px", fontSize: 11, border: "1px solid #e7e5e4", borderRadius: 5, fontFamily: "inherit", boxSizing: "border-box", marginBottom: 4, outline: "none" }}
+        />
+        {loaders
+          .filter((l) => l.active && (l.name.toLowerCase().includes(loaderSearch.toLowerCase()) || l.id.toLowerCase().includes(loaderSearch.toLowerCase())))
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .map((l) => (
+            <button key={l.id} onClick={() => { onReassign(l.id); setLoaderSearch(""); }} style={QS.reassignOpt}>
+              <span style={QS.reassignDot} />
+              <span style={{ fontWeight: 600 }}>{l.name}</span>
+              <span style={{ color: "#a8a29e", marginLeft: 4 }}>· {l.id}</span>
+              <span style={{ flex: 1 }} />
+              <span style={QS.reassignMuelle}>M{(l.muelle_actual || "—").padStart(2, "0")}</span>
+            </button>
+          ))}
       </div>
     )}
   </div>
   );
 };
 
-const AssignedCard = ({ item, loader, helper, loaders, onReassign, onRemove, showReassignMenu, onOpenReassign, onAssignHelper, onRemoveHelper, showHelperMenu, onOpenHelperMenu }) => (
+const AssignedCard = ({ item, loader, helper, loaders, onReassign, onRemove, showReassignMenu, onOpenReassign, onAssignHelper, onRemoveHelper, showHelperMenu, onOpenHelperMenu, onChangeQueueType }) => {
+  const [loaderSearch, setLoaderSearch] = React.useState("");
+  return (
   <div style={{ ...QS.card, background: "#eff6ff", borderLeft: "3px solid #0ea5e9" }}>
     <div style={QS.cardHead}>
       <div style={QS.cardLeft}>
@@ -930,6 +1217,15 @@ const AssignedCard = ({ item, loader, helper, loaders, onReassign, onRemove, sho
         <button onClick={onOpenReassign} title="Reasignar a otro cargador" style={QS.iconBtn}>
           <IconRefresh size={12} />
         </button>
+        {onChangeQueueType && (
+          <button
+            onClick={() => onChangeQueueType(item.queue_type === "refrigerado" ? "ambiente" : "refrigerado")}
+            title={item.queue_type === "refrigerado" ? "Mover a cola ambiente ☼" : "Mover a cola refrigerado ❄"}
+            style={{ ...QS.iconBtn, fontSize: 12, color: item.queue_type === "refrigerado" ? "#9a3412" : "#0c4a6e" }}
+          >
+            {item.queue_type === "refrigerado" ? "☼" : "❄"}
+          </button>
+        )}
         <button onClick={onRemove} title="Cancelar" style={QS.iconBtn}>
           <IconX size={13} />
         </button>
@@ -966,34 +1262,57 @@ const AssignedCard = ({ item, loader, helper, loaders, onReassign, onRemove, sho
             </button>
           </div>
         ) : (
-          loaders.filter((l) => l.active && l.id !== item.assigned_to).map((l) => (
-            <button key={l.id} onClick={() => onAssignHelper(l.id)} style={QS.reassignOpt}>
-              <span style={{ ...QS.reassignDot, background: "#22c55e" }} />
-              <span style={{ fontWeight: 600 }}>{l.id}</span>
-              <span style={{ color: "#a8a29e", marginLeft: 4 }}>· {l.name}</span>
-              <span style={{ flex: 1 }} />
-              <span style={QS.reassignMuelle}>M{(l.muelle_actual || "—").padStart(2, "0")}</span>
-            </button>
-          ))
+          <>
+            <input
+              autoFocus
+              value={loaderSearch}
+              onChange={(e) => setLoaderSearch(e.target.value)}
+              placeholder="Buscar cargador…"
+              style={{ width: "100%", padding: "5px 8px", fontSize: 11, border: "1px solid #e7e5e4", borderRadius: 5, fontFamily: "inherit", boxSizing: "border-box", marginBottom: 4, outline: "none" }}
+            />
+            {loaders
+              .filter((l) => l.active && l.id !== item.assigned_to && (l.name.toLowerCase().includes(loaderSearch.toLowerCase()) || l.id.toLowerCase().includes(loaderSearch.toLowerCase())))
+              .sort((a, b) => a.name.localeCompare(b.name))
+              .map((l) => (
+                <button key={l.id} onClick={() => { onAssignHelper(l.id); setLoaderSearch(""); }} style={QS.reassignOpt}>
+                  <span style={{ ...QS.reassignDot, background: "#22c55e" }} />
+                  <span style={{ fontWeight: 600 }}>{l.name}</span>
+                  <span style={{ color: "#a8a29e", marginLeft: 4 }}>· {l.id}</span>
+                  <span style={{ flex: 1 }} />
+                  <span style={QS.reassignMuelle}>M{(l.muelle_actual || "—").padStart(2, "0")}</span>
+                </button>
+              ))}
+          </>
         )}
       </div>
     )}
     {showReassignMenu && (
       <div style={QS.reassignMenu}>
         <div style={QS.reassignHint}>Reasignar a:</div>
-        {loaders.filter((l) => l.active && l.id !== item.assigned_to).map((l) => (
-          <button key={l.id} onClick={() => onReassign(l.id)} style={QS.reassignOpt}>
-            <span style={QS.reassignDot} />
-            <span style={{ fontWeight: 600 }}>{l.id}</span>
-            <span style={{ color: "#a8a29e", marginLeft: 4 }}>· {l.name}</span>
-            <span style={{ flex: 1 }} />
-            <span style={QS.reassignMuelle}>M{(l.muelle_actual || "—").padStart(2, "0")}</span>
-          </button>
-        ))}
+        <input
+          autoFocus
+          value={loaderSearch}
+          onChange={(e) => setLoaderSearch(e.target.value)}
+          placeholder="Buscar cargador…"
+          style={{ width: "100%", padding: "5px 8px", fontSize: 11, border: "1px solid #e7e5e4", borderRadius: 5, fontFamily: "inherit", boxSizing: "border-box", marginBottom: 4, outline: "none" }}
+        />
+        {loaders
+          .filter((l) => l.active && l.id !== item.assigned_to && (l.name.toLowerCase().includes(loaderSearch.toLowerCase()) || l.id.toLowerCase().includes(loaderSearch.toLowerCase())))
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .map((l) => (
+            <button key={l.id} onClick={() => { onReassign(l.id); setLoaderSearch(""); }} style={QS.reassignOpt}>
+              <span style={QS.reassignDot} />
+              <span style={{ fontWeight: 600 }}>{l.name}</span>
+              <span style={{ color: "#a8a29e", marginLeft: 4 }}>· {l.id}</span>
+              <span style={{ flex: 1 }} />
+              <span style={QS.reassignMuelle}>M{(l.muelle_actual || "—").padStart(2, "0")}</span>
+            </button>
+          ))}
       </div>
     )}
   </div>
-);
+  );
+};
 
 const PendingMerchCard = ({ item, onRemove, onRefreshNumsup }) => {
   const [editRuta, setEditRuta] = useState(false);
@@ -1141,21 +1460,158 @@ const LoaderCard = ({ loader, current, onEdit, onRemove }) => (
   </div>
 );
 
-const DoneCard = ({ item, loader }) => (
-  <div style={QS.doneCard}>
-    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
-      <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
-        <span style={{ fontSize: 13, fontWeight: 600, color: "#1c1917", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{item.destino}</span>
-        <span style={{ fontSize: 10, color: "#a8a29e", fontFamily: "ui-monospace, monospace" }}>
-          {item.id} · {loader?.id || "?"} · M{(item.muelle || "—").padStart(2, "0")}
-        </span>
+const DoneCard = ({ item, loader }) => {
+  const [expanded, setExpanded] = React.useState(false);
+  const hasData = item.load_start_at || item.load_end_at || (item.checklist && Object.keys(item.checklist).length > 0) || (item.photos && item.photos.length > 0);
+  const [lightboxSrc, setLightboxSrc] = React.useState(null);
+  return (
+    <div style={QS.doneCard}>
+      {lightboxSrc && (
+        <div onClick={() => setLightboxSrc(null)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.85)", zIndex: 99999, display: "flex", alignItems: "center", justifyContent: "center", cursor: "zoom-out" }}>
+          <img src={lightboxSrc} alt="foto" style={{ maxWidth: "90vw", maxHeight: "90vh", borderRadius: 8, boxShadow: "0 0 40px rgba(0,0,0,0.5)" }} />
+        </div>
+      )}
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
+        <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+          <span style={{ fontSize: 13, fontWeight: 600, color: "#1c1917", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{item.destino}</span>
+          <span style={{ fontSize: 10, color: "#a8a29e", fontFamily: "ui-monospace, monospace" }}>
+            {item.id} · {loader?.id || "?"} · M{(item.muelle || "—").padStart(2, "0")}
+          </span>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <span style={{ fontSize: 10, color: "#15803d", fontWeight: 700, letterSpacing: 0.5, textTransform: "uppercase", whiteSpace: "nowrap" }}>
+            ✓ {item.completed_at || fmtT(item.finished_at)}
+          </span>
+          <button onClick={() => setExpanded(v => !v)} style={{ background: "transparent", border: "1px solid #e7e5e4", borderRadius: 5, fontSize: 10, color: "#78716c", cursor: "pointer", padding: "2px 7px", fontFamily: "inherit", whiteSpace: "nowrap" }}>
+            {expanded ? "▲" : "▼ ver"}
+          </button>
+        </div>
       </div>
-      <span style={{ fontSize: 10, color: "#15803d", fontWeight: 700, letterSpacing: 0.5, textTransform: "uppercase", whiteSpace: "nowrap" }}>
-        ✓ {item.completed_at || fmtT(item.finished_at)}
-      </span>
+      {expanded && (
+        <div style={{ marginTop: 10, borderTop: "1px solid #f4f4f3", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+          {!hasData && (
+            <div style={{ fontSize: 11, color: "#a8a29e", textAlign: "center", padding: "4px 0" }}>Sin datos adicionales registrados</div>
+          )}
+          {(item.load_start_at || item.load_end_at) && (
+            <div style={{ display: "flex", gap: 6 }}>
+              {item.load_start_at && <span style={{ fontSize: 10, background: "#dcfce7", color: "#166534", padding: "2px 8px", borderRadius: 4, fontFamily: "ui-monospace, monospace" }}>▶ {fmtT(item.load_start_at)}</span>}
+              {item.load_end_at && <span style={{ fontSize: 10, background: "#dcfce7", color: "#166534", padding: "2px 8px", borderRadius: 4, fontFamily: "ui-monospace, monospace" }}>■ {fmtT(item.load_end_at)}</span>}
+            </div>
+          )}
+          {item.photos && item.photos.length > 0 && (
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              {item.photos.map((src, i) => (
+                <img key={i} src={src} alt={`foto-${i+1}`}
+                  style={{ width: 64, height: 64, objectFit: "cover", borderRadius: 6, border: "1px solid #e7e5e4", cursor: "zoom-in" }}
+                  onClick={() => setLightboxSrc(src)} />
+              ))}
+            </div>
+          )}
+          {item.checklist && Object.keys(item.checklist).length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+              {CHECKLIST_LABELS.map(({ key, label }) => {
+                const val = item.checklist[key];
+                if (val === undefined || val === null) return null;
+                return (
+                  <div key={key} style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "#57534e", padding: "1px 0" }}>
+                    <span>{label}</span>
+                    <span style={{ fontWeight: 700, color: val === true ? "#15803d" : "#dc2626" }}>{val === true ? "SÍ" : "NO"}</span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
     </div>
-  </div>
-);
+  );
+};
+
+const AUDIT_CFG = {
+  asignada:   { color: "#166534", bg: "#dcfce7", border: "#22c55e",  label: "Asignada"   },
+  finalizada: { color: "#1e40af", bg: "#dbeafe", border: "#3b82f6",  label: "Finalizada" },
+  encolada:   { color: "#6d28d9", bg: "#ede9fe", border: "#8b5cf6",  label: "Encolada"   },
+  reasignada: { color: "#92400e", bg: "#fef3c7", border: "#f59e0b",  label: "Reasignada" },
+};
+
+const AuditEntry = ({ e, doneItem }) => {
+  const [open, setOpen] = React.useState(false);
+  const c = AUDIT_CFG[e.action] || { color: "#57534e", bg: "#f4f4f3", border: "#a8a29e", label: e.action || "?" };
+  const hasData = doneItem && (doneItem.load_start_at || doneItem.load_end_at ||
+    (doneItem.checklist && Object.keys(doneItem.checklist).length > 0) ||
+    (doneItem.photos && doneItem.photos.length > 0) ||
+    (doneItem.supervisor_files && doneItem.supervisor_files.length > 0));
+  return (
+    <div style={{ background: "#ffffff", borderTop: "1px solid #e7e5e4", borderBottom: "1px solid #e7e5e4", borderRight: "1px solid #e7e5e4", borderLeft: "4px solid " + c.border, borderRadius: "0 6px 6px 0", marginBottom: 4 }}>
+      <div style={{ padding: "9px 14px", lineHeight: "1.4" }}>
+        <span style={{ display: "inline-block", fontSize: 10, fontWeight: 700, padding: "2px 8px", borderRadius: 4, background: c.bg, color: c.color, textTransform: "uppercase", letterSpacing: 0.5, marginRight: 10, verticalAlign: "middle" }}>
+          {c.label}
+        </span>
+        <b style={{ fontSize: 13, color: "#111111", marginRight: 6 }}>{e.destino || "—"}</b>
+        {e.viaje_n && <span style={{ fontSize: 11, color: "#999999", marginRight: 6 }}>#{e.viaje_n}</span>}
+        {e.loader_id && <span style={{ fontSize: 11, fontWeight: 700, color: "#333333", marginRight: 6 }}>· {e.loader_id}</span>}
+        {e.muelle && <span style={{ fontSize: 11, color: "#666666", marginRight: 6 }}>M{e.muelle}</span>}
+        {e.prev_loader_id && <span style={{ fontSize: 11, color: "#999999", marginRight: 6 }}>← {e.prev_loader_id}</span>}
+        <span style={{ fontSize: 11, color: "#999999", float: "right" }}>{(e.ts || "").slice(11, 16)}</span>
+        {e.action === "finalizada" && (
+          <button onClick={() => setOpen(v => !v)} style={{ float: "right", background: "transparent", border: "1px solid #e7e5e4", borderRadius: 4, fontSize: 10, color: "#78716c", cursor: "pointer", padding: "1px 7px", fontFamily: "inherit", marginRight: 8 }}>
+            {open ? "▲" : "▼ ver"}
+          </button>
+        )}
+      </div>
+      {open && e.action === "finalizada" && (
+        <div style={{ borderTop: "1px solid #f4f4f3", padding: "10px 14px", display: "flex", flexDirection: "column", gap: 8 }}>
+          {!hasData && (
+            <div style={{ fontSize: 11, color: "#a8a29e", textAlign: "center" }}>Sin datos adicionales registrados</div>
+          )}
+          {doneItem && (doneItem.load_start_at || doneItem.load_end_at) && (
+            <div style={{ display: "flex", gap: 6 }}>
+              {doneItem.load_start_at && <span style={{ fontSize: 10, background: "#dcfce7", color: "#166534", padding: "2px 8px", borderRadius: 4, fontFamily: "ui-monospace, monospace" }}>▶ {fmtT(doneItem.load_start_at)}</span>}
+              {doneItem.load_end_at   && <span style={{ fontSize: 10, background: "#dcfce7", color: "#166534", padding: "2px 8px", borderRadius: 4, fontFamily: "ui-monospace, monospace" }}>■ {fmtT(doneItem.load_end_at)}</span>}
+            </div>
+          )}
+          {doneItem && doneItem.photos && doneItem.photos.length > 0 && (
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              {doneItem.photos.map((src, i) => (
+                <img key={i} src={src} alt={`foto-${i+1}`} style={{ width: 64, height: 64, objectFit: "cover", borderRadius: 6, border: "1px solid #e7e5e4" }} />
+              ))}
+            </div>
+          )}
+          {doneItem && doneItem.supervisor_files && doneItem.supervisor_files.length > 0 && (
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              {doneItem.supervisor_files.map((f, i) => {
+                const src = `data:${f.type};base64,${f.data}`;
+                return f.type && f.type.startsWith("image/") ? (
+                  <img key={i} src={src} alt={f.name} style={{ width: 64, height: 64, objectFit: "cover", borderRadius: 6, border: "1px solid #ddd6fe" }} />
+                ) : (
+                  <a key={i} href={src} target="_blank" rel="noopener noreferrer"
+                    style={{ width: 64, height: 64, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", background: "#ede9fe", borderRadius: 6, border: "1px solid #ddd6fe", textDecoration: "none" }}>
+                    <span style={{ fontSize: 22 }}>📄</span>
+                    <span style={{ fontSize: 8, color: "#57534e", marginTop: 2 }}>{(f.name.split(".").pop() || "").toUpperCase()}</span>
+                  </a>
+                );
+              })}
+            </div>
+          )}
+          {doneItem && doneItem.checklist && Object.keys(doneItem.checklist).length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+              {CHECKLIST_LABELS.map(({ key, label }) => {
+                const val = doneItem.checklist[key];
+                if (val === undefined || val === null) return null;
+                return (
+                  <div key={key} style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "#57534e", padding: "1px 0" }}>
+                    <span>{label}</span>
+                    <span style={{ fontWeight: 700, color: val === true ? "#15803d" : "#dc2626" }}>{val === true ? "SÍ" : "NO"}</span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
 
 const Meta = ({ label, value }) => (
   <div style={QS.meta}>
@@ -1209,20 +1665,20 @@ const QS = {
   colHead: { display: "flex", justifyContent: "space-between", alignItems: "center", padding: "12px 18px", background: "#fafaf9", borderBottom: "1px solid #e7e5e4", flexShrink: 0 },
   colTitle: { fontSize: 11, fontWeight: 700, letterSpacing: 1.2, color: "#1c1917", textTransform: "uppercase" },
   colCount: { fontSize: 11, fontWeight: 600, color: "#a8a29e", padding: "2px 9px", background: "#fff", borderRadius: 999, border: "1px solid #e7e5e4" },
-  list: { flex: 1, overflowY: "auto", padding: "12px 12px 24px", display: "flex", flexDirection: "column", gap: 8 },
+  list: { flex: 1, overflowY: "auto", padding: "6px 8px 16px", display: "flex", flexDirection: "column", gap: 5 },
 
-  card: { background: "#fff", border: "1px solid #e7e5e4", borderRadius: 8, padding: 12, position: "relative", transition: "all 160ms" },
-  cardHead: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 },
-  cardLeft: { display: "flex", alignItems: "center", gap: 8, minWidth: 0, flexWrap: "wrap" },
+  card: { background: "#fff", border: "1px solid #e7e5e4", borderRadius: 7, padding: "7px 9px", position: "relative", transition: "all 160ms" },
+  cardHead: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 },
+  cardLeft: { display: "flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" },
   cardPos: { fontSize: 11, fontWeight: 700, color: "#a8a29e", fontFamily: "ui-monospace, monospace" },
   cardTicket: { fontSize: 11, fontWeight: 600, color: "#1c1917", fontFamily: "ui-monospace, monospace", letterSpacing: 0.5 },
-  cardRight: { display: "flex", gap: 4 },
-  iconBtn: { background: "transparent", border: "none", padding: 4, color: "#a8a29e", cursor: "pointer", display: "flex", alignItems: "center", borderRadius: 4 },
-  cardBody: { display: "flex", flexDirection: "column", gap: 6 },
+  cardRight: { display: "flex", gap: 2 },
+  iconBtn: { background: "transparent", border: "none", padding: 3, color: "#a8a29e", cursor: "pointer", display: "flex", alignItems: "center", borderRadius: 4 },
+  cardBody: { display: "flex", flexDirection: "column", gap: 4 },
   cardTitleRow: { display: "flex", justifyContent: "space-between", alignItems: "center" },
-  cardDestino: { fontSize: 14, fontWeight: 700, letterSpacing: -0.3, color: "#1c1917", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+  cardDestino: { fontSize: 13, fontWeight: 700, letterSpacing: -0.3, color: "#1c1917", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
   tipoBadge: { fontSize: 11, padding: "2px 7px", borderRadius: 999, fontWeight: 700 },
-  cardMeta: { display: "flex", gap: 12, alignItems: "center" },
+  cardMeta: { display: "flex", gap: 8, alignItems: "center" },
   cardTractora: { fontSize: 11, fontFamily: "ui-monospace, monospace", color: "#78716c", fontWeight: 600 },
   meta: { display: "flex", flexDirection: "column", lineHeight: 1.1 },
   metaLbl: { fontSize: 9, fontWeight: 700, letterSpacing: 1, color: "#a8a29e", textTransform: "uppercase" },

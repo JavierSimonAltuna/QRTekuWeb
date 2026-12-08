@@ -23,9 +23,33 @@ import pandas as pd
 import qrcode
 
 # ─── Configuración (ajusta a tu entorno real) ───────────────────────────
-ODBC_DSN = "INFOLOG"
-ODBC_UID = "infolog"
-ODBC_PWD = "infolog"
+def _load_odbc_config() -> dict:
+    """Lee las credenciales ODBC sin dejarlas en el código.
+
+    Prioridad: variables de entorno PULSO_ODBC_DSN / PULSO_ODBC_UID / PULSO_ODBC_PWD,
+    y si no, odbc_config.json junto al .exe (o junto a este .py en desarrollo).
+    Ver odbc_config.example.json. odbc_config.json está en .gitignore.
+    """
+    import sys
+    base = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
+    cfg: dict = {}
+    f = base / "odbc_config.json"
+    if f.exists():
+        try:
+            cfg = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:
+            cfg = {}
+    return {
+        "dsn": os.environ.get("PULSO_ODBC_DSN") or cfg.get("dsn", ""),
+        "uid": os.environ.get("PULSO_ODBC_UID") or cfg.get("uid", ""),
+        "pwd": os.environ.get("PULSO_ODBC_PWD") or cfg.get("pwd", ""),
+    }
+
+
+_ODBC_CFG = _load_odbc_config()
+ODBC_DSN = _ODBC_CFG["dsn"]
+ODBC_UID = _ODBC_CFG["uid"]
+ODBC_PWD = _ODBC_CFG["pwd"]
 TABLE_NAME   = "FGE50STO.GEZCAM"
 TABLE_GECLI2  = "FGE50STO.GECLI2"
 TABLE_GESUPE6 = "FGE50STO.GESUPE6"
@@ -377,7 +401,7 @@ def load_excel(path: str) -> tuple[list[dict], str]:
             break
 
     raw.columns = _make_unique_columns(raw.iloc[hdr])
-    df = raw.iloc[hdr + 1:].reset_index(drop=True).head(400)
+    df = raw.iloc[hdr + 1:].reset_index(drop=True).head(600)
 
     # ── Detectar columnas con cabeceras multi-fila (filas anteriores a la fila DESTINO)
     # Busca la columna cuyas filas de pre-cabecera contienen "SALIDA"+"PREV" y "COD"+"CENTRO"
@@ -440,14 +464,19 @@ def load_excel(path: str) -> tuple[list[dict], str]:
         if not muelle and len(df.columns) > 11:
             muelle = _safe_str(r.iloc[11])
         # HORA ACULE (columna AA = índice 26)
+        # '0.0'/'0' = celda de hora vacía con formato de hora en Excel → no aculado
         hora_acule = ""
         for col in df.columns:
             cu = str(col).upper().replace("\n", "").replace(" ", "").replace("\t", "")
-            if not hora_acule and "ACULE" in cu:
-                hora_acule = _norm_hora(r.get(col, ""))
+            if "ACULE" in cu:
+                raw_v = str(r.get(col, "")).strip()
+                if raw_v not in ("0.0", "0", "0.00", "", "nan"):
+                    hora_acule = _norm_hora(r.get(col, ""))
                 break
         if not hora_acule and len(df.columns) > 26:
-            hora_acule = _norm_hora(r.iloc[26])
+            raw_v = str(r.iloc[26]).strip()
+            if raw_v not in ("0.0", "0", "0.00", "", "nan"):
+                hora_acule = _norm_hora(r.iloc[26])
         aculado = bool(hora_acule.strip())
 
         # HORA SALIDA PREVISTA — columna detectada por cabecera o fallback AB (índice 27).
@@ -502,25 +531,29 @@ def load_excel(path: str) -> tuple[list[dict], str]:
                     if cod_centro:
                         break
 
-        # Recoger todos los precintos con el mismo Nº viaje (cada uno con su centro)
+        # Recoger todos los precintos con el mismo Nº viaje (cada uno con su centro y playa)
         precintos_data = []
         if precinto_col is not None and n_col and n:
             target = _norm_n(n)
             try:
                 matching = df[df[n_col].apply(_norm_n) == target]
                 seen = set()
+                _pcol = next((c for c in df.columns
+                              if str(c).upper().replace("\n","").replace(" ","").replace("\t","") == "PLAYA"), None)
                 for _, mrow in matching.iterrows():
                     pv = _safe_str(mrow.get(precinto_col, ""))
                     if pv and pv not in seen:
                         seen.add(pv)
                         centro_v = _safe_str(mrow.get("DESTINO", ""))
-                        precintos_data.append({"centro": centro_v, "precinto": pv})
+                        playa_v = (_safe_str(mrow.get(_pcol, "")) if _pcol
+                                   else (_safe_str(mrow.iloc[10]) if len(df.columns) > 10 else ""))
+                        precintos_data.append({"centro": centro_v, "precinto": pv, "playa": playa_v})
             except Exception:
                 pass
         if not precintos_data and precinto_col is not None:
             only = _safe_str(r.get(precinto_col, ""))
             if only:
-                precintos_data = [{"centro": destino, "precinto": only}]
+                precintos_data = [{"centro": destino, "precinto": only, "playa": playa}]
 
         # Viaje combinado (precintos con distintos centros) → invertir el orden,
         # porque el orden de carga es inverso al orden de descarga del Excel.

@@ -20,6 +20,7 @@ import webview
 
 from api import Api
 from http_api import make_handler
+from app_logger import log, log_exc
 
 HTTP_PORT = int(os.environ.get("PULSO_PORT", 8765))
 
@@ -69,19 +70,23 @@ def main():
         import tkinter as tk
         from tkinter import messagebox
         root = tk.Tk(); root.withdraw()
-        messagebox.showerror("PULSO · Error",
+        messagebox.showerror("PULSO 6.0 · Error",
                              f"No se encontró web/index.html\nEsperado en: {web_dir}")
         return
 
     api = Api()
     port, ip_lan = start_local_server(web_dir, api)
+    api.set_server_info(ip_lan, port)
     url = f"http://127.0.0.1:{port}/index.html"
+    supervisor_url_lan = f"http://{ip_lan}:{port}/index.html"
     loader_url_lan = f"http://{ip_lan}:{port}/index.html?mode=loader"
-    print(f"\n[PULSO] Supervisor: {url}")
+    log("INFO", "PULSO arrancado", ip=ip_lan, puerto=port)
+    print(f"\n[PULSO] Supervisor (local):   {url}")
+    print(f"[PULSO] Supervisor (tablet):  {supervisor_url_lan}")
     print(f"[PULSO] Cargador (móvil LAN): {loader_url_lan}\n")
 
     window = webview.create_window(
-        title="PULSO · Garvasa",
+        title="PULSO 6.0 · Garvasa",
         url=url,
         js_api=api,
         width=1440,
